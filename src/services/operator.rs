@@ -1631,13 +1631,15 @@ pub trait OperatorService: Send + Sync {
     /// Full route-stop-mapping across all routes (for CSV export).
     async fn export_route_stop_mapping(&self, gtfs_id: &str) -> AppResult<Vec<Value>>;
 
-    /// Resolves tier via route_internal → service_type_internal join. `Err` on DB failure so
-    /// callers can distinguish "no tiers exist" (Ok(empty)) from "DB blip, don't overwrite state".
-    async fn get_service_tiers_for_routes(
+    /// A route's configured tier via route_internal.bus_service_type_id, merged into the
+    /// live snapshot by `resolve_live_applicable_tiers`. `Ok(empty)` when none is configured.
+    async fn get_configured_service_tiers(
         &self,
-        gtfs_id: &str,
-        route_ids: &[String],
-    ) -> AppResult<HashMap<String, ServiceTierType>>;
+        _gtfs_id: &str,
+        _route_ids: &[String],
+    ) -> AppResult<HashMap<String, ServiceTierType>> {
+        Ok(HashMap::new())
+    }
 
     /// Returns the underlying pool for streaming responses. None for mock implementations.
     fn pool(&self) -> Option<&PgPool> {
@@ -1950,14 +1952,6 @@ impl OperatorService for MockOperatorService {
     async fn export_route_stop_mapping(&self, _gtfs_id: &str) -> AppResult<Vec<Value>> {
         mock_err!()
     }
-
-    async fn get_service_tiers_for_routes(
-        &self,
-        _gtfs_id: &str,
-        _route_ids: &[String],
-    ) -> AppResult<HashMap<String, ServiceTierType>> {
-        Ok(HashMap::new())
-    }
 }
 
 struct DeviceIdsCache {
@@ -2023,62 +2017,6 @@ impl DBOperatorService {
 
     fn cache_expired(ts: SystemTime, secs: u64) -> bool {
         ts.elapsed().unwrap_or_default() >= Duration::from_secs(secs)
-    }
-
-    /// Load the designation name→id map for a gtfs_id if missing or expired (12h TTL).
-    async fn ensure_designation_cache(&self, gtfs_id: &str) -> AppResult<()> {
-        {
-            let cache = self.designation_cache.read().await;
-            if let Some((_, ts)) = cache.by_gtfs.get(gtfs_id) {
-                if !Self::cache_expired(*ts, DESIGNATION_CACHE_SECS) {
-                    return Ok(());
-                }
-            }
-        }
-
-        info!("Loading designation cache from DB for gtfs_id={}", gtfs_id);
-        let rows = sqlx::query_as::<_, (String, String)>(
-            "SELECT designation_id::text, LOWER(designation_name) FROM designations_internal WHERE deleted = false AND gtfs_id = $1",
-        )
-        .bind(gtfs_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::DbError(format!("designation cache load: {}", e)))?;
-
-        let map: HashMap<String, String> = rows.into_iter().map(|(id, name)| (name, id)).collect();
-        info!(
-            "Designation cache loaded with {} entries for gtfs_id={}",
-            map.len(),
-            gtfs_id
-        );
-
-        let mut cache = self.designation_cache.write().await;
-        cache
-            .by_gtfs
-            .insert(gtfs_id.to_string(), (map, SystemTime::now()));
-        Ok(())
-    }
-
-    async fn designation_id_for(&self, gtfs_id: &str, role: &str) -> AppResult<String> {
-        self.ensure_designation_cache(gtfs_id).await?;
-        let cache = self.designation_cache.read().await;
-        let map = cache
-            .by_gtfs
-            .get(gtfs_id)
-            .map(|(m, _)| m)
-            .expect("cache populated by ensure_designation_cache");
-        // role could be "conductors" or "drivers"; strip trailing 's' for matching
-        let search = role.trim_end_matches('s').to_lowercase();
-        // Find partial match (e.g. "conductor" matches "conductor", "driver" matches "driver")
-        map.iter()
-            .find(|(name, _)| name.contains(&search))
-            .map(|(_, id)| id.clone())
-            .ok_or_else(|| {
-                AppError::NotFound(format!(
-                    "No designation found for role '{}' in gtfs_id '{}'",
-                    role, gtfs_id
-                ))
-            })
     }
 
     async fn get_service_type_map(
@@ -2147,6 +2085,62 @@ impl DBOperatorService {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| AppError::DbError(format!("fetch_route_bus_service_type_ids: {}", e)))
+    }
+
+    /// Load the designation name→id map for a gtfs_id if missing or expired (12h TTL).
+    async fn ensure_designation_cache(&self, gtfs_id: &str) -> AppResult<()> {
+        {
+            let cache = self.designation_cache.read().await;
+            if let Some((_, ts)) = cache.by_gtfs.get(gtfs_id) {
+                if !Self::cache_expired(*ts, DESIGNATION_CACHE_SECS) {
+                    return Ok(());
+                }
+            }
+        }
+
+        info!("Loading designation cache from DB for gtfs_id={}", gtfs_id);
+        let rows = sqlx::query_as::<_, (String, String)>(
+            "SELECT designation_id::text, LOWER(designation_name) FROM designations_internal WHERE deleted = false AND gtfs_id = $1",
+        )
+        .bind(gtfs_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::DbError(format!("designation cache load: {}", e)))?;
+
+        let map: HashMap<String, String> = rows.into_iter().map(|(id, name)| (name, id)).collect();
+        info!(
+            "Designation cache loaded with {} entries for gtfs_id={}",
+            map.len(),
+            gtfs_id
+        );
+
+        let mut cache = self.designation_cache.write().await;
+        cache
+            .by_gtfs
+            .insert(gtfs_id.to_string(), (map, SystemTime::now()));
+        Ok(())
+    }
+
+    async fn designation_id_for(&self, gtfs_id: &str, role: &str) -> AppResult<String> {
+        self.ensure_designation_cache(gtfs_id).await?;
+        let cache = self.designation_cache.read().await;
+        let map = cache
+            .by_gtfs
+            .get(gtfs_id)
+            .map(|(m, _)| m)
+            .expect("cache populated by ensure_designation_cache");
+        // role could be "conductors" or "drivers"; strip trailing 's' for matching
+        let search = role.trim_end_matches('s').to_lowercase();
+        // Find partial match (e.g. "conductor" matches "conductor", "driver" matches "driver")
+        map.iter()
+            .find(|(name, _)| name.contains(&search))
+            .map(|(_, id)| id.clone())
+            .ok_or_else(|| {
+                AppError::NotFound(format!(
+                    "No designation found for role '{}' in gtfs_id '{}'",
+                    role, gtfs_id
+                ))
+            })
     }
 }
 
@@ -4746,7 +4740,7 @@ impl OperatorService for DBOperatorService {
         Ok(rows)
     }
 
-    async fn get_service_tiers_for_routes(
+    async fn get_configured_service_tiers(
         &self,
         gtfs_id: &str,
         route_ids: &[String],

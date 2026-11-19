@@ -9,11 +9,15 @@ use crate::models::{
 };
 use crate::models::{GTFSAlternateStopData, TripDetails, TripStopDetail};
 use crate::services::chalo_vehicle_cache::{chalo_gtfs_ids, ChaloVehicleCache};
+use crate::services::db_vehicle_reader::VehicleDataReader;
+use crate::services::db_vehicle_reader_internal::VehicleDataReaderInternal;
 use crate::services::gtfs_db_source::{
     is_fare_stage_dict, overlays_from_patterns, parse_headsign_stage, plan_feed_actions, DbTrip,
     DbTrips, FeedAction, GtfsDbSource, TripOverlay,
 };
-use crate::services::operator::{OperatorService, SUPPORTED_OPERATOR_GTFS_IDS};
+use crate::services::operator::{
+    OperatorService, INTERNAL_ONLY_GTFS_IDS, SUPPORTED_OPERATOR_GTFS_IDS,
+};
 use crate::services::webhook;
 use crate::tools::error::{AppError, AppResult};
 use arc_swap::ArcSwap;
@@ -30,7 +34,7 @@ use shared::tools::prometheus::CALL_EXTERNAL_API;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::fs::File;
 use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
@@ -161,6 +165,16 @@ pub struct GTFSService {
     cached_data_bytes: Arc<ArcSwap<Vec<u8>>>,
     /// Set once at startup so refreshes can enrich routes with DB-only fields (e.g. encoded_polyline).
     operator_service: std::sync::OnceLock<Arc<dyn OperatorService>>,
+    /// Set once at startup, same as `operator_service`: the external-replica live
+    /// schedule-snapshot source (see `resolve_live_applicable_tiers`).
+    vehicle_reader: std::sync::OnceLock<Arc<dyn VehicleDataReader>>,
+    /// Set once at startup: the internal-DB live schedule-snapshot source, same role as
+    /// `vehicle_reader` but for an `INTERNAL_ONLY_GTFS_IDS` feed.
+    vehicle_reader_internal: std::sync::OnceLock<Arc<dyn VehicleDataReaderInternal>>,
+    /// Resolved applicable-tiers cache: (gtfs_id, route_id) -> (tiers, resolved_at). Short
+    /// TTL (`APPLICABLE_TIER_CACHE_SECS`) so a rebuild doesn't redo this every cycle.
+    applicable_tier_cache:
+        Arc<RwLock<HashMap<(String, String), (Vec<ServiceTierType>, SystemTime)>>>,
     /// Source for DB-backed feeds; `None` only when `internal_database_url` is
     /// not set. Which feeds it actually serves from the DB is decided live -
     /// see `create_db_source`'s doc comment.
@@ -222,6 +236,9 @@ impl GTFSService {
             trip_details_cache: Arc::new(RwLock::new(HashMap::new())),
             cached_data_bytes: Arc::new(ArcSwap::from_pointee(Vec::new())),
             operator_service: std::sync::OnceLock::new(),
+            vehicle_reader: std::sync::OnceLock::new(),
+            vehicle_reader_internal: std::sync::OnceLock::new(),
+            applicable_tier_cache: Arc::new(RwLock::new(HashMap::new())),
             db_source,
             trip_overlays: Arc::new(RwLock::new(HashMap::new())),
             reload_lock: tokio::sync::Mutex::new(()),
@@ -284,6 +301,14 @@ impl GTFSService {
 
     pub fn set_operator_service(&self, op: Arc<dyn OperatorService>) {
         let _ = self.operator_service.set(op);
+    }
+
+    pub fn set_vehicle_reader(&self, reader: Arc<dyn VehicleDataReader>) {
+        let _ = self.vehicle_reader.set(reader);
+    }
+
+    pub fn set_vehicle_reader_internal(&self, reader: Arc<dyn VehicleDataReaderInternal>) {
+        let _ = self.vehicle_reader_internal.set(reader);
     }
 
     pub async fn load_initial_data(&self) -> AppResult<()> {
@@ -585,6 +610,7 @@ impl GTFSService {
             "Resolved route service tiers for {} GTFS IDs",
             route_service_tiers_by_gtfs.len()
         );
+        let route_applicable_tiers_by_gtfs = self.build_route_applicable_tiers(&all_routes).await;
 
         let seat_layout_mapping_by_gtfs = self.read_seat_layout_mapping_csv().await?;
         info!(
@@ -604,6 +630,7 @@ impl GTFSService {
             &route_trip_counts,
             &route_stop_counts,
             &route_service_tiers_by_gtfs,
+            &route_applicable_tiers_by_gtfs,
         );
 
         // Build stops data first (needed by route data for parent_stop_code lookup)
@@ -713,6 +740,7 @@ impl GTFSService {
         temp_data.route_example_trip_by_gtfs = route_example_trip_by_gtfs;
         temp_data.alternate_stop_by_gtfs = alternate_stops_by_gtfs;
         temp_data.route_service_tiers_by_gtfs = route_service_tiers_by_gtfs;
+        temp_data.route_applicable_tiers_by_gtfs = route_applicable_tiers_by_gtfs;
         temp_data.seat_layout_mapping_by_gtfs = seat_layout_mapping_by_gtfs;
         temp_data.pre_computed_stops_by_gtfs = pre_computed_stops_by_gtfs;
         temp_data.db_feed_versions = db_feed_versions;
@@ -1161,10 +1189,6 @@ impl GTFSService {
         csv_map: HashMap<String, HashMap<String, ServiceTierType>>,
         all_routes: &[NandiRoutesRes],
     ) -> HashMap<String, HashMap<String, ServiceTierType>> {
-        let Some(op_svc) = self.operator_service.get() else {
-            return csv_map;
-        };
-
         let mut routes_by_gtfs: HashMap<String, HashSet<String>> = HashMap::new();
         for route in all_routes {
             let Some((gtfs_id, route_code)) = route.id.split_once(':') else {
@@ -1179,9 +1203,8 @@ impl GTFSService {
                 .insert(route_code.to_string());
         }
 
-        // Prior snapshot's tiers — used to carry state forward on DB failure so a blip
-        // doesn't strip serviceTierType from the published data.
-        let prior = self.data.load();
+        // One framework for every SUPPORTED_OPERATOR_GTFS_IDS feed -- see
+        // resolve_live_applicable_tiers for the per-gtfs_id snapshot/fallback it uses.
         let mut merged = csv_map;
         for (gtfs_id, all_route_ids) in routes_by_gtfs {
             let uncovered: Vec<String> = match merged.get(&gtfs_id) {
@@ -1195,46 +1218,220 @@ impl GTFSService {
                 continue;
             }
 
-            match op_svc
-                .get_service_tiers_for_routes(&gtfs_id, &uncovered)
-                .await
-            {
-                Ok(db_map) => {
-                    info!(
-                        "Route service tiers for {}: DB fallback resolved {}/{} uncovered routes",
-                        gtfs_id,
-                        db_map.len(),
-                        uncovered.len()
-                    );
-                    if db_map.is_empty() {
-                        continue;
-                    }
-                    let inner = merged.entry(gtfs_id).or_default();
-                    for (route_id, tier) in db_map {
+            let live = self
+                .resolve_live_applicable_tiers(&gtfs_id, &uncovered)
+                .await;
+            info!(
+                "Route service tiers for {}: live/configured-tier resolution covered {}/{} uncovered routes",
+                gtfs_id,
+                live.len(),
+                uncovered.len()
+            );
+            if !live.is_empty() {
+                let inner = merged.entry(gtfs_id).or_default();
+                for (route_id, tiers) in live {
+                    if let Some(tier) = tiers.into_iter().next() {
                         inner.entry(route_id).or_insert(tier);
-                    }
-                }
-                Err(e) => {
-                    let prior_inner = prior.route_service_tiers_by_gtfs.get(&gtfs_id);
-                    let carried = prior_inner
-                        .map(|m| uncovered.iter().filter(|r| m.contains_key(*r)).count())
-                        .unwrap_or(0);
-                    warn!(
-                        "Route service tiers for {}: DB fallback failed ({}); carrying {} prior-cycle tiers forward",
-                        gtfs_id, e, carried
-                    );
-                    if let Some(prior_inner) = prior_inner {
-                        let inner = merged.entry(gtfs_id).or_default();
-                        for route_id in &uncovered {
-                            if let Some(tier) = prior_inner.get(route_id) {
-                                inner.entry(route_id.clone()).or_insert(tier.clone());
-                            }
-                        }
                     }
                 }
             }
         }
         merged
+    }
+
+    async fn build_route_applicable_tiers(
+        &self,
+        all_routes: &[NandiRoutesRes],
+    ) -> HashMap<String, HashMap<String, Vec<ServiceTierType>>> {
+        let mut routes_by_gtfs: HashMap<String, HashSet<String>> = HashMap::new();
+        for route in all_routes {
+            let Some((gtfs_id, route_code)) = route.id.split_once(':') else {
+                continue;
+            };
+            if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+                continue;
+            }
+            routes_by_gtfs
+                .entry(gtfs_id.to_string())
+                .or_default()
+                .insert(route_code.to_string());
+        }
+
+        // One framework for every SUPPORTED_OPERATOR_GTFS_IDS feed -- see
+        // resolve_live_applicable_tiers for the per-gtfs_id snapshot/fallback it uses.
+        let mut result = HashMap::new();
+        for (gtfs_id, route_ids) in routes_by_gtfs {
+            let route_ids: Vec<String> = route_ids.into_iter().collect();
+            let live = self
+                .resolve_live_applicable_tiers(&gtfs_id, &route_ids)
+                .await;
+            info!(
+                "Applicable service tiers for {}: live/configured-tier resolution covered {}/{} routes",
+                gtfs_id,
+                live.len(),
+                route_ids.len()
+            );
+            if !live.is_empty() {
+                result.insert(gtfs_id, live);
+            }
+        }
+        result
+    }
+
+    /// Matches the live snapshot's own freshness window (`SCHEDULE_SNAPSHOT_TTL`).
+    const APPLICABLE_TIER_CACHE_SECS: u64 = 30;
+
+    /// One framework for every operator feed: live snapshot unioned with the route's
+    /// configured tier, so a route still reports something off-peak. Best-effort throughout.
+    async fn resolve_live_applicable_tiers(
+        &self,
+        gtfs_id: &str,
+        route_ids: &[String],
+    ) -> HashMap<String, Vec<ServiceTierType>> {
+        let mut result: HashMap<String, Vec<ServiceTierType>> = HashMap::new();
+        let mut uncached: Vec<String> = Vec::new();
+
+        {
+            let cache = self.applicable_tier_cache.read().await;
+            for route_id in route_ids {
+                let key = (gtfs_id.to_string(), route_id.clone());
+                match cache.get(&key) {
+                    Some((tiers, ts))
+                        if ts.elapsed().unwrap_or_default()
+                            < Duration::from_secs(Self::APPLICABLE_TIER_CACHE_SECS) =>
+                    {
+                        if !tiers.is_empty() {
+                            result.insert(route_id.clone(), tiers.clone());
+                        }
+                    }
+                    _ => uncached.push(route_id.clone()),
+                }
+            }
+        }
+        if uncached.is_empty() {
+            return result;
+        }
+
+        let is_internal = INTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id);
+
+        let live: HashMap<String, Vec<ServiceTierType>> = if is_internal {
+            match self.vehicle_reader_internal.get() {
+                Some(vr) => vr
+                    .get_applicable_service_tiers_by_route(gtfs_id)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "resolve_live_applicable_tiers({}): internal live snapshot failed ({}); using the configured tier alone for every uncached route",
+                            gtfs_id, e
+                        );
+                        HashMap::new()
+                    }),
+                None => HashMap::new(),
+            }
+        } else {
+            // vehicle_reader's snapshot carries no gtfs_id -- safe only while chennai_bus is
+            // the sole non-INTERNAL_ONLY_GTFS_IDS feed sharing this reader.
+            match self.vehicle_reader.get() {
+                Some(vr) => vr
+                    .get_applicable_service_tiers_by_route()
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "resolve_live_applicable_tiers({}): external live snapshot failed ({}); using the configured tier alone for every uncached route",
+                            gtfs_id, e
+                        );
+                        HashMap::new()
+                    }),
+                None => HashMap::new(),
+            }
+        };
+
+        // Configured tier, queried for the full batch -- unioned in below, not just a
+        // fallback for what the snapshot missed.
+        let configured: HashMap<String, ServiceTierType> = if is_internal {
+            match self.operator_service.get() {
+                Some(op_svc) => op_svc
+                    .get_configured_service_tiers(gtfs_id, &uncached)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "resolve_live_applicable_tiers({}): configured-tier lookup failed ({}); continuing without it",
+                            gtfs_id, e
+                        );
+                        HashMap::new()
+                    }),
+                None => HashMap::new(),
+            }
+        } else {
+            match self.vehicle_reader.get() {
+                Some(vr) => vr
+                    .get_configured_service_tiers(&uncached)
+                    .await
+                    .unwrap_or_else(|e| {
+                        warn!(
+                            "resolve_live_applicable_tiers({}): configured-tier lookup failed ({}); continuing without it",
+                            gtfs_id, e
+                        );
+                        HashMap::new()
+                    }),
+                None => HashMap::new(),
+            }
+        };
+
+        let mut resolved_now: HashMap<String, Vec<ServiceTierType>> = HashMap::new();
+        for route_id in &uncached {
+            let mut tiers = live.get(route_id).cloned().unwrap_or_default();
+            if let Some(tier) = configured.get(route_id) {
+                if !tiers.contains(tier) {
+                    tiers.push(tier.clone());
+                }
+            }
+            if !tiers.is_empty() {
+                resolved_now.insert(route_id.clone(), tiers);
+            }
+        }
+
+        // Last resort: carry the prior cycle's tiers forward rather than blanking a route
+        // a transient failure left uncovered on both sources above.
+        let still_uncovered: Vec<&String> = uncached
+            .iter()
+            .filter(|r| !resolved_now.contains_key(*r))
+            .collect();
+        if !still_uncovered.is_empty() {
+            let prior = self.data.load();
+            let prior_applicable = prior.route_applicable_tiers_by_gtfs.get(gtfs_id);
+            let prior_single = prior.route_service_tiers_by_gtfs.get(gtfs_id);
+            let mut carried = 0;
+            for route_id in still_uncovered {
+                if let Some(tiers) = prior_applicable.and_then(|m| m.get(route_id)) {
+                    resolved_now.insert(route_id.clone(), tiers.clone());
+                    carried += 1;
+                } else if let Some(tier) = prior_single.and_then(|m| m.get(route_id)) {
+                    resolved_now.insert(route_id.clone(), vec![tier.clone()]);
+                    carried += 1;
+                }
+            }
+            if carried > 0 {
+                warn!(
+                    "resolve_live_applicable_tiers({}): carrying {} prior-cycle tiers forward for routes neither the live snapshot nor the configured tier covered",
+                    gtfs_id, carried
+                );
+            }
+        }
+
+        let now = SystemTime::now();
+        let mut cache = self.applicable_tier_cache.write().await;
+        for route_id in &uncached {
+            let tiers = resolved_now.get(route_id).cloned().unwrap_or_default();
+            cache.insert(
+                (gtfs_id.to_string(), route_id.clone()),
+                (tiers.clone(), now),
+            );
+            if !tiers.is_empty() {
+                result.insert(route_id.clone(), tiers);
+            }
+        }
+        result
     }
 
     async fn read_route_service_tiers_csv(
@@ -1435,6 +1632,7 @@ impl GTFSService {
         trip_counts: &HashMap<String, i32>,
         stop_counts: &HashMap<String, HashMap<String, usize>>,
         route_service_tiers: &HashMap<String, HashMap<String, ServiceTierType>>,
+        route_applicable_tiers: &HashMap<String, HashMap<String, Vec<ServiceTierType>>>,
     ) -> HashMap<String, HashMap<String, NandiRoutesRes>> {
         let mut routes_by_gtfs: HashMap<String, HashMap<String, NandiRoutesRes>> = HashMap::new();
         for route in routes {
@@ -1448,6 +1646,11 @@ impl GTFSService {
             let service_tier_type = route_service_tiers
                 .get(gtfs_id)
                 .and_then(|m| m.get(route_code))
+                .cloned();
+            let applicable_service_types = route_applicable_tiers
+                .get(gtfs_id)
+                .and_then(|m| m.get(route_code))
+                .filter(|tiers| tiers.len() > 1)
                 .cloned();
 
             let route_res = NandiRoutesRes {
@@ -1470,6 +1673,7 @@ impl GTFSService {
                 start_point: route.start_point,
                 end_point: route.end_point,
                 service_tier_type,
+                applicable_service_types,
                 encoded_polyline: None,
                 // Preprocessed input never carries one (None here already); a DB
                 // feed's gtfs_route.route_tag (set by GtfsDbSource::load_feed)
@@ -1566,41 +1770,40 @@ impl GTFSService {
             }
         }
 
-        let Some(op_svc) = self.operator_service.get() else {
-            return;
-        };
+        // One resolve_live_applicable_tiers call gives both service_tier_type (dominant
+        // entry) and applicable_service_types (the full list); only fills what's missing.
         for (gtfs_id, routes) in routes_by_gtfs.iter_mut() {
             if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id.as_str()) {
                 continue;
             }
             let uncovered: Vec<String> = routes
                 .iter()
-                .filter_map(|(rid, r)| r.service_tier_type.is_none().then(|| rid.clone()))
+                .filter_map(|(rid, r)| {
+                    (r.service_tier_type.is_none() || r.applicable_service_types.is_none())
+                        .then(|| rid.clone())
+                })
                 .collect();
             if uncovered.is_empty() {
                 continue;
             }
-            match op_svc
-                .get_service_tiers_for_routes(gtfs_id, &uncovered)
-                .await
-            {
-                Ok(db_map) => {
-                    info!(
-                        "enrich_routes_with_db_service_tiers({}): resolved {}/{} uncovered routes",
-                        gtfs_id,
-                        db_map.len(),
-                        uncovered.len()
-                    );
-                    for (route_id, tier) in db_map {
-                        if let Some(route) = routes.get_mut(&route_id) {
-                            route.service_tier_type = Some(tier);
-                        }
+            let live = self
+                .resolve_live_applicable_tiers(gtfs_id, &uncovered)
+                .await;
+            info!(
+                "enrich_routes_with_db_service_tiers({}): live/configured-tier resolution covered {}/{} uncovered routes",
+                gtfs_id,
+                live.len(),
+                uncovered.len()
+            );
+            for (route_id, tiers) in live {
+                if let Some(route) = routes.get_mut(&route_id) {
+                    if route.service_tier_type.is_none() {
+                        route.service_tier_type = tiers.first().cloned();
+                    }
+                    if route.applicable_service_types.is_none() && tiers.len() > 1 {
+                        route.applicable_service_types = Some(tiers);
                     }
                 }
-                Err(e) => warn!(
-                    "enrich_routes_with_db_service_tiers({}): DB fallback failed ({}); leaving snapshot values as-is",
-                    gtfs_id, e
-                ),
             }
         }
     }
@@ -2457,10 +2660,16 @@ impl GTFSService {
         let tiers = self
             .build_route_service_tiers(csv_tiers, &feed.routes)
             .await;
+        let applicable_tiers = self.build_route_applicable_tiers(&feed.routes).await;
         let trip_counts = self.calculate_trip_counts(&feed.patterns);
         let stop_counts = self.calculate_stop_counts(&feed.patterns);
-        let mut routes =
-            self.build_routes_by_gtfs(feed.routes.clone(), &trip_counts, &stop_counts, &tiers);
+        let mut routes = self.build_routes_by_gtfs(
+            feed.routes.clone(),
+            &trip_counts,
+            &stop_counts,
+            &tiers,
+            &applicable_tiers,
+        );
         let stops = self.build_stops_by_gtfs(feed.stops.clone(), &data.stop_regional_names_by_gtfs);
         let alternates = self.build_alternate_stops_by_gtfs(feed.stops.clone());
         let route_data = self.build_route_data(
@@ -2495,6 +2704,11 @@ impl GTFSService {
         replace_feed_entry(&mut data.station_platforms_by_gtfs, stations, gtfs_id);
         replace_feed_entry(&mut data.route_example_trip_by_gtfs, trip_map, gtfs_id);
         replace_feed_entry(&mut data.route_service_tiers_by_gtfs, tiers, gtfs_id);
+        replace_feed_entry(
+            &mut data.route_applicable_tiers_by_gtfs,
+            applicable_tiers,
+            gtfs_id,
+        );
         replace_feed_entry(&mut data.pre_computed_stops_by_gtfs, pre_computed, gtfs_id);
         match routes_hash {
             Some(h) => {
@@ -2602,10 +2816,16 @@ impl GTFSService {
         let mut data = base.clone();
         let csv_tiers = self.read_route_service_tiers_csv().await?;
         let tiers = self.build_route_service_tiers(csv_tiers, &routes).await;
+        let applicable_tiers = self.build_route_applicable_tiers(&routes).await;
         let trip_counts = self.calculate_trip_counts(&patterns);
         let stop_counts = self.calculate_stop_counts(&patterns);
-        let mut routes_by_gtfs =
-            self.build_routes_by_gtfs(routes, &trip_counts, &stop_counts, &tiers);
+        let mut routes_by_gtfs = self.build_routes_by_gtfs(
+            routes,
+            &trip_counts,
+            &stop_counts,
+            &tiers,
+            &applicable_tiers,
+        );
         // Preprocessed routes get their polyline from route_internal, same as
         // a normal boot - unlike a DB feed, which takes it from gtfs_route.
         self.enrich_routes_from_route_internal(&mut routes_by_gtfs)
@@ -2643,6 +2863,11 @@ impl GTFSService {
         replace_feed_entry(&mut data.station_platforms_by_gtfs, stations, gtfs_id);
         replace_feed_entry(&mut data.route_example_trip_by_gtfs, trip_map, gtfs_id);
         replace_feed_entry(&mut data.route_service_tiers_by_gtfs, tiers, gtfs_id);
+        replace_feed_entry(
+            &mut data.route_applicable_tiers_by_gtfs,
+            applicable_tiers,
+            gtfs_id,
+        );
         replace_feed_entry(&mut data.pre_computed_stops_by_gtfs, pre_computed, gtfs_id);
         match routes_hash {
             // Plain routes hash, not db_feed_data_hash: a preprocessed feed's
