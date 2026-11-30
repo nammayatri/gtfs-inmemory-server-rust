@@ -13,13 +13,18 @@ import { h, clear, fmtCount, plural, errorText, fmtDate } from "./util.js";
 // Which side of a migration this editor is: master writes files, prod reads them.
 export const environment = () => (state.me && state.me.environment) || "prod";
 
-// What the whole feed's file carries: all of it, always (docs section 23).
-const CARRIES = [
-  "stops, stations and their geofences",
-  "routes and their stop lists",
-  "stages, each route's list of them and its temporary routes",
-  "calendars and trips",
-  "every other GTFS file: agency, fares, shapes, transfers, …",
+// The parts of the whole feed's file, in step order (docs section 23). Every one
+// is ticked to begin with; a part left out is not in the file, and prod changes
+// nothing of its own for it (`not_in_file`). Calendars and trips, and the other
+// GTFS files, are written from the whole timetable held in memory: chennai_bus's
+// whole feed answered 503 on master (2026-11-30) while its stops, routes and
+// stages downloaded in 7 s.
+const SCOPES = [
+  ["stops", "Stops, stations and their geofences"],
+  ["routes", "Routes and their stop lists"],
+  ["stages", "Stages, each route's list of them and its temporary routes"],
+  ["timetables", "Calendars and trips"],
+  ["records", "Every other GTFS file: agency, fares, shapes, transfers, …"],
 ];
 
 const STEP_TITLE = {
@@ -57,15 +62,28 @@ export function migrationSection() {
 
 function exportSection() {
   const g = enc(state.feedId);
-  // no scopes: the server writes the whole feed
-  const link = h("a.btn.secondary", { id: "download-migration", download: "", href: `${API_BASE}feeds/${g}/migration` },
-    "Download for prod");
+  const inputs = SCOPES.map(([k]) => h("input", { type: "checkbox", value: k, id: `scope-${k}`, checked: true }));
+  const link = h("a.btn.secondary", { id: "download-migration", download: "" }, "Download for prod");
+  const none = h("p.hint", { hidden: true }, "Choose at least one part.");
+  const sync = () => {
+    // the scopes from the page's own list, never read back from the DOM
+    const picked = SCOPES.filter((_, i) => inputs[i].checked).map(([k]) => k);
+    // every part: no scopes, and the server writes the whole feed
+    link.href = picked.length === SCOPES.length
+      ? `${API_BASE}feeds/${g}/migration`
+      : `${API_BASE}feeds/${g}/migration?scopes=${picked.map(enc).join(",")}`;
+    link.hidden = !picked.length;
+    none.hidden = !!picked.length;
+  };
+  inputs.forEach((i) => i.addEventListener("change", sync));
+  sync();
   return h("section.feed-section#migration",
     h("h2", "Move to prod"),
-    h("p.hint", "Master and prod each have their own database. Download the whole feed, then read the file in on prod's Feed page: it becomes prod drafts that a second person approves and commits there. One committed draft downloads from its own page."),
-    h("div.migration-scopes", h("p", "The file carries every part of the feed:"),
-      h("ul", CARRIES.map((c) => h("li", c)))),
-    h("div.btn-row", link));
+    h("p.hint", "Master and prod each have their own database. Download the feed, then read the file in on prod's Feed page: it becomes prod drafts that a second person approves and commits there. One committed draft downloads from its own page."),
+    h("fieldset.migration-scopes", h("legend", "What the file carries"),
+      SCOPES.map(([, label], i) => h("label.check", { for: inputs[i].id }, inputs[i], label)),
+      h("p.hint", "Prod changes nothing of its own for a part left out. Calendars and trips, and the other GTFS files, are written from the whole timetable: on a large feed such as chennai_bus, leave them out unless prod needs them, or the download can fail.")),
+    h("div.btn-row", link, none));
 }
 
 function importSection() {
