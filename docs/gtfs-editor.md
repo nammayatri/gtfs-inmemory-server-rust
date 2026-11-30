@@ -5297,7 +5297,8 @@ adds `scopes` and the files of each scope:
 | `records` | `gtfs.zip`: every other file of it the editor keeps as records - agency, fares, shapes, transfers, pathways, levels, areas, networks, translations, feed_info, ... |
 
 A file carries **every scope unless asked for fewer** (`scopes=`), and the
-dashboard always downloads the whole feed. The whole feed is read in one
+dashboard downloads the parts ticked - all of them unless some are left out
+(below, "Dashboard"). The whole feed is read in one
 repeatable-read snapshot, so its files agree with each other. A file written
 before a part was carried (`geofences.json`, `route_stops.json`,
 `variants.json`, `records`; before 2026-11-27), or asked for fewer scopes, is
@@ -5451,11 +5452,22 @@ writing a file is audited `migration_exported`.
 
 ### Dashboard
 
-On master, the Feed page's **Move to prod** (admin): what the file carries -
-always the whole feed, nothing to leave out (2026-11-27; it had a box per scope,
-and a file downloaded without timetables moved no stop list of a feed without
-stages, shillong_shared_cab v19) - and **Download for prod**; a committed
-draft's page has **Download for prod** too.
+On master, the Feed page's **Move to prod** (admin): a box per part of the file
+(stops, routes, stages, timetables, records), every one ticked, and **Download
+for prod**; with every box ticked it asks for no `scopes`, which is the whole
+feed, and with none ticked there is nothing to download. A committed draft's
+page has **Download for prod** too.
+
+The boxes were taken out on 2026-11-27, when a file downloaded without
+timetables moved no stop list of a feed without stages (shillong_shared_cab
+v19); `routes` has carried the stop lists since. They came back on 2026-11-30:
+`timetables` and `records` are written from the whole timetable, loaded and
+zipped in memory inside the request, and chennai_bus's whole feed (v427)
+answered 503 on master while its stops, routes and stages downloaded in 7 s
+(6 MB). chennai_bus takes its trips from the preprocessed feed (`trips_source`),
+so leaving `timetables` out moves no trip it serves; with `records` left out too,
+prod keeps its own agency, fares, shapes and the rest. Writing the whole feed in
+the background, as imports are read in (18.15), is not done yet.
 On prod, the Feed page's **Bring from master** (admin): the file, "Prod's own
 edits count from version" for the first whole-feed migration, **Check** (a dry
 run in the background), the report - each step, the drafts it would make, prod's

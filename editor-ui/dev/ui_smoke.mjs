@@ -2529,9 +2529,20 @@ async function migrationFlow() {
   await go("#/feed");
   await waitFor(`document.querySelector("#migration h2")?.textContent === "Move to prod"`, "Move to prod on master's Feed page");
   const href = () => evaluate(`document.getElementById("download-migration").getAttribute("href")`);
-  check((await href()).endsWith("feeds/chennai_bus/migration"), `the whole feed, every part of it (${await href()})`);
-  check(!(await has("#migration input[type=checkbox]")), "nothing to leave out");
-  check((await evaluate(`document.querySelectorAll("#migration li").length`)) === 5, "what the file carries is listed");
+  check((await href()).endsWith("feeds/chennai_bus/migration"), `every part ticked: the whole feed, no scopes (${await href()})`);
+  check((await evaluate(`document.querySelectorAll("#migration input[type=checkbox]:checked").length`)) === 5,
+    "every part of the file is listed, and ticked to begin with");
+  // the parts written from the whole timetable can be left out (a large feed's download fails with them)
+  await clickSel("#scope-timetables", "Calendars and trips");
+  await clickSel("#scope-records", "Every other GTFS file");
+  check((await href()).endsWith("feeds/chennai_bus/migration?scopes=stops,routes,stages"), `only the parts ticked (${await href()})`);
+  const part = await evaluate(`fetch(document.getElementById("download-migration").href, { credentials: "same-origin" }).then((r) => r.status)`);
+  check(part === 200, `a file of some parts downloads (${part})`);
+  for (const k of ["stops", "routes", "stages"]) await clickSel(`#scope-${k}`, k);
+  check(await evaluate(`document.getElementById("download-migration").hidden`), "nothing ticked: no download");
+  check((await text("#migration")).includes("Choose at least one part."), "nothing ticked: says to choose one");
+  for (const k of ["stops", "routes", "stages", "timetables", "records"]) await clickSel(`#scope-${k}`, k);
+  check((await href()).endsWith("feeds/chennai_bus/migration"), `every part ticked again: the whole feed (${await href()})`);
   const file = await evaluate(`fetch(document.getElementById("download-migration").href, { credentials: "same-origin" })
     .then(async (r) => ({ status: r.status, type: r.headers.get("content-type"), bytes: Array.from(new Uint8Array(await r.arrayBuffer())) }))`);
   check(file.status === 200 && file.type === "application/zip" && file.bytes.length > 0, `the feed downloads as a zip (${file.status} ${file.type})`);
