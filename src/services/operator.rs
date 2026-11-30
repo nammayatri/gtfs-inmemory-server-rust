@@ -50,7 +50,68 @@ pub fn waybill_statuses() -> Vec<&'static str> {
     ]
 }
 
-pub const SUPPORTED_OPERATOR_GTFS_IDS: &[&str] = &["chennai_bus", "kolkata_bus"];
+const DEFAULT_SUPPORTED_OPERATOR_GTFS_IDS: &[&str] = &["chennai_bus", "kolkata_bus", "patna_bus"];
+
+struct OperatorGtfsIds {
+    supported: Vec<String>,
+    internal_only: Vec<String>,
+    external_only: Vec<String>,
+}
+
+static OPERATOR_GTFS_IDS: std::sync::OnceLock<OperatorGtfsIds> = std::sync::OnceLock::new();
+
+fn owned(ids: &[&str]) -> Vec<String> {
+    ids.iter().map(|id| id.to_string()).collect()
+}
+
+pub fn init_operator_gtfs_ids(
+    supported: Option<Vec<String>>,
+    internal_only: Option<Vec<String>>,
+    external_only: Option<Vec<String>>,
+) {
+    let ids = OperatorGtfsIds {
+        supported: supported.unwrap_or_else(|| owned(DEFAULT_SUPPORTED_OPERATOR_GTFS_IDS)),
+        internal_only: internal_only.unwrap_or_else(|| owned(DEFAULT_INTERNAL_ONLY_GTFS_IDS)),
+        external_only: external_only.unwrap_or_else(|| owned(DEFAULT_EXTERNAL_ONLY_GTFS_IDS)),
+    };
+    info!(
+        "operator gtfs ids: supported={:?} internal_only={:?} external_only={:?}",
+        ids.supported, ids.internal_only, ids.external_only
+    );
+    if OPERATOR_GTFS_IDS.set(ids).is_err() {
+        warn!("operator gtfs ids were already initialised; the configured lists are ignored");
+    }
+}
+
+fn operator_gtfs_ids() -> &'static OperatorGtfsIds {
+    OPERATOR_GTFS_IDS.get_or_init(|| OperatorGtfsIds {
+        supported: owned(DEFAULT_SUPPORTED_OPERATOR_GTFS_IDS),
+        internal_only: owned(DEFAULT_INTERNAL_ONLY_GTFS_IDS),
+        external_only: owned(DEFAULT_EXTERNAL_ONLY_GTFS_IDS),
+    })
+}
+
+pub fn supported_operator_gtfs_ids() -> &'static [String] {
+    &operator_gtfs_ids().supported
+}
+
+pub fn is_supported_operator_gtfs_id(gtfs_id: &str) -> bool {
+    operator_gtfs_ids().supported.iter().any(|id| id == gtfs_id)
+}
+
+pub fn is_internal_only_gtfs_id(gtfs_id: &str) -> bool {
+    operator_gtfs_ids()
+        .internal_only
+        .iter()
+        .any(|id| id == gtfs_id)
+}
+
+pub fn is_external_only_gtfs_id(gtfs_id: &str) -> bool {
+    operator_gtfs_ids()
+        .external_only
+        .iter()
+        .any(|id| id == gtfs_id)
+}
 
 /// Master switch for the waybill repeater's automatic behaviours: auto-close on last trip,
 /// the go-online fallback in resolve_waybill, successor-creation on close, and the reconciler
@@ -161,10 +222,10 @@ pub async fn run_repeater_reconciler_tick(
 }
 
 /// gtfs_ids that should only use the internal reader (no external fetch)
-pub const INTERNAL_ONLY_GTFS_IDS: &[&str] = &["kolkata_bus"];
+const DEFAULT_INTERNAL_ONLY_GTFS_IDS: &[&str] = &["kolkata_bus", "patna_bus"];
 
 /// gtfs_ids that should only use the external reader (no internal fetch)
-pub const EXTERNAL_ONLY_GTFS_IDS: &[&str] = &[];
+const DEFAULT_EXTERNAL_ONLY_GTFS_IDS: &[&str] = &[];
 
 pub const MAX_QUERY_LIMIT: i64 = 1000;
 pub const MAX_QUERY_FILTERS: usize = 5;

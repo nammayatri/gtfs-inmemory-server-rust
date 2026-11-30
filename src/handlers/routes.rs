@@ -3,9 +3,9 @@ use crate::services::fleet_operator::{
     TripAction, WaybillAnchor,
 };
 use crate::services::operator::{
-    break_types, day_types, shift_types, trip_types, waybill_statuses, FleetRow, QueryBody,
-    VehicleUpsertRequest, EXTERNAL_ONLY_GTFS_IDS, INTERNAL_ONLY_GTFS_IDS, MAX_QUERY_LIMIT,
-    SUPPORTED_OPERATOR_GTFS_IDS,
+    break_types, day_types, is_external_only_gtfs_id, is_internal_only_gtfs_id,
+    is_supported_operator_gtfs_id, shift_types, supported_operator_gtfs_ids, trip_types,
+    waybill_statuses, FleetRow, QueryBody, VehicleUpsertRequest, MAX_QUERY_LIMIT,
 };
 use actix_web::{
     web::{self, Data, Json, Path, Query},
@@ -737,22 +737,23 @@ pub async fn clear_depot_cache(app_state: Data<AppState>) -> AppResult<HttpRespo
 /// chennai_bus reads both (external first); kolkata_bus is internal-only.
 fn depot_feed_sources(gtfs_id: &str) -> (bool, bool) {
     (
-        !INTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id),
-        !EXTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id),
+        !is_internal_only_gtfs_id(gtfs_id),
+        !is_external_only_gtfs_id(gtfs_id),
     )
 }
 
 /// 404 + FEED_NOT_FOUND for an unknown feed. v1's `check_gtfs_id` answers 400 and is kept as-is
 /// for the ~30 existing operator endpoints that already return it.
 fn check_feed_v2(gtfs_id: &str) -> AppResult<()> {
-    if SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+    if is_supported_operator_gtfs_id(gtfs_id) {
         Ok(())
     } else {
         Err(AppError::NotFoundCoded(
             error_codes::FEED_NOT_FOUND,
             format!(
                 "gtfs_id '{}' is not a known operator feed. Known: {:?}",
-                gtfs_id, SUPPORTED_OPERATOR_GTFS_IDS
+                gtfs_id,
+                supported_operator_gtfs_ids()
             ),
         ))
     }
@@ -2309,7 +2310,7 @@ async fn resolve_vehicle_properties(
     gtfs_id: &str,
     vehicle_no: &str,
 ) -> VehicleProperties {
-    if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+    if !is_supported_operator_gtfs_id(gtfs_id) {
         return VehicleProperties::default();
     }
 
@@ -2402,7 +2403,7 @@ async fn get_vehicle_service_type_with_optional_internal_cache(
     gtfs_id: &str,
     vehicle_no: &str,
 ) -> AppResult<Option<String>> {
-    if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+    if !is_supported_operator_gtfs_id(gtfs_id) {
         return fetch_vehicle_service_type(app_state, gtfs_id, vehicle_no).await;
     }
 
@@ -3741,7 +3742,7 @@ pub async fn get_bus_trip_schedule(
         .unwrap_or_default();
 
     // kolkata_bus: internal only; chennai_bus: both external + internal
-    let (external_rows, internal_rows) = if INTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id.as_str()) {
+    let (external_rows, internal_rows) = if is_internal_only_gtfs_id(gtfs_id.as_str()) {
         (
             vec![],
             app_state
@@ -3853,7 +3854,7 @@ pub async fn get_bus_route_schedule(
     // Operator gtfs_ids (e.g. chennai_bus, kolkata_bus) - internal DB flow
     // Single join query returns waybills + trip (bstd & bstf) times
     // No per-vehicle get_vehicle_data call req
-    if SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id.as_str()) {
+    if is_supported_operator_gtfs_id(gtfs_id.as_str()) {
         let just_internal = query.just_internal.unwrap_or(false);
         let just_external = query.just_external.unwrap_or(false);
         let vehicle_number = query.vehicle_number.as_deref();
@@ -3868,7 +3869,7 @@ pub async fn get_bus_route_schedule(
 
         // Fetch from external tables unless the query forces internal-only
         // or the gtfs_id is listed as internal-only.
-        let fetch_external = !just_internal && !INTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id.as_str());
+        let fetch_external = !just_internal && !is_internal_only_gtfs_id(gtfs_id.as_str());
         if fetch_external {
             let mut ext_rows = app_state
                 .db_vehicle_reader
@@ -3879,7 +3880,7 @@ pub async fn get_bus_route_schedule(
 
         // Fetch from internal tables unless the query forces external-only
         // or the gtfs_id is listed as external-only.
-        let fetch_internal = !just_external && !EXTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id.as_str());
+        let fetch_internal = !just_external && !is_external_only_gtfs_id(gtfs_id.as_str());
         if fetch_internal {
             let mut int_rows = app_state
                 .db_vehicle_reader_internal
@@ -4328,12 +4329,13 @@ pub async fn get_cache_data_by_gtfs_id(
 }
 
 fn check_gtfs_id(gtfs_id: &str) -> AppResult<()> {
-    if SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+    if is_supported_operator_gtfs_id(gtfs_id) {
         Ok(())
     } else {
         Err(AppError::BadRequest(format!(
             "gtfs_id '{}' is not supported for operator APIs. Supported: {:?}",
-            gtfs_id, SUPPORTED_OPERATOR_GTFS_IDS
+            gtfs_id,
+            supported_operator_gtfs_ids()
         )))
     }
 }
@@ -5579,8 +5581,8 @@ pub async fn get_routes_served_today_v2(
             .collect();
         return Ok(HttpResponse::Ok().json(routes));
     }
-    if SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id.as_str()) {
-        let external = if INTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id.as_str()) {
+    if is_supported_operator_gtfs_id(gtfs_id.as_str()) {
+        let external = if is_internal_only_gtfs_id(gtfs_id.as_str()) {
             Vec::new()
         } else {
             app_state
@@ -5588,7 +5590,7 @@ pub async fn get_routes_served_today_v2(
                 .get_routes_served_today()
                 .await?
         };
-        let internal = if EXTERNAL_ONLY_GTFS_IDS.contains(&gtfs_id.as_str()) {
+        let internal = if is_external_only_gtfs_id(gtfs_id.as_str()) {
             Vec::new()
         } else {
             app_state

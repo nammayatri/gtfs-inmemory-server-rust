@@ -30,6 +30,12 @@ async fn main() -> anyhow::Result<()> {
 
     let _guard = setup_tracing(app_config.logger_cfg);
 
+    gtfs_routes_service::services::operator::init_operator_gtfs_ids(
+        app_config.operator_gtfs_ids.clone(),
+        app_config.internal_only_gtfs_ids.clone(),
+        app_config.external_only_gtfs_ids.clone(),
+    );
+
     // Build-snapshot mode (image-build time): serialize preprocessed data to snapshot.bin and exit.
     if env::args().any(|a| a == "--build-snapshot") {
         use gtfs_routes_service::services::gtfs_service::GTFSService;
