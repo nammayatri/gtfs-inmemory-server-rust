@@ -139,6 +139,12 @@ pub struct AppConfig {
     pub route_schedule_drop_past_trips: bool,
     #[serde(default)]
     pub gps_processor_url: Option<String>,
+    #[serde(default)]
+    pub operator_gtfs_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub internal_only_gtfs_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub external_only_gtfs_ids: Option<Vec<String>>,
     /// GTFS metadata editor (docs/gtfs-editor.md). Every field is optional so
     /// existing dhall configs still parse; the editor stays off unless enabled.
     #[serde(default)]

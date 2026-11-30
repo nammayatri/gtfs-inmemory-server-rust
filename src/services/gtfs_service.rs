@@ -13,7 +13,7 @@ use crate::services::gtfs_db_source::{
     is_fare_stage_dict, overlays_from_patterns, parse_headsign_stage, plan_feed_actions, DbTrip,
     DbTrips, FeedAction, GtfsDbSource, TripOverlay,
 };
-use crate::services::operator::{OperatorService, SUPPORTED_OPERATOR_GTFS_IDS};
+use crate::services::operator::{is_supported_operator_gtfs_id, OperatorService};
 use crate::services::webhook;
 use crate::tools::error::{AppError, AppResult};
 use arc_swap::ArcSwap;
@@ -1170,7 +1170,7 @@ impl GTFSService {
             let Some((gtfs_id, route_code)) = route.id.split_once(':') else {
                 continue;
             };
-            if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+            if !is_supported_operator_gtfs_id(gtfs_id) {
                 continue;
             }
             routes_by_gtfs
@@ -1570,7 +1570,7 @@ impl GTFSService {
             return;
         };
         for (gtfs_id, routes) in routes_by_gtfs.iter_mut() {
-            if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id.as_str()) {
+            if !is_supported_operator_gtfs_id(gtfs_id.as_str()) {
                 continue;
             }
             let uncovered: Vec<String> = routes

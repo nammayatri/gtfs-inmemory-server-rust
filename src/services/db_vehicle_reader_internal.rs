@@ -12,7 +12,7 @@ use crate::models::{
     VehicleData, VehicleDataWithRouteId, VehicleProperties, WaybillMetadataResponse, WaybillStatus,
     WaybillTripInfo,
 };
-use crate::services::operator::SUPPORTED_OPERATOR_GTFS_IDS;
+use crate::services::operator::{is_supported_operator_gtfs_id, supported_operator_gtfs_ids};
 use crate::services::schedule_snapshot::{
     ScheduleSnapshot, ScheduleSnapshotCache, ScheduleTripRow, ScheduledTrip, SCHEDULE_SNAPSHOT_TTL,
 };
@@ -1130,7 +1130,7 @@ impl DBVehicleReaderInternal {
     }
 
     async fn schedule_snapshot(&self, gtfs_id: &str) -> Option<Arc<ScheduleSnapshot>> {
-        if !SUPPORTED_OPERATOR_GTFS_IDS.contains(&gtfs_id) {
+        if !is_supported_operator_gtfs_id(gtfs_id) {
             return None;
         }
         let pool = self.pool.clone()?;
@@ -1322,7 +1322,7 @@ impl VehicleDataReaderInternal for DBVehicleReaderInternal {
 
     async fn warm_schedule_snapshots(&self) {
         futures::future::join_all(
-            SUPPORTED_OPERATOR_GTFS_IDS
+            supported_operator_gtfs_ids()
                 .iter()
                 .map(|gtfs_id| self.schedule_snapshot(gtfs_id)),
         )
