@@ -4,13 +4,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::sync::RwLock;
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 
 use crate::environment::AppConfig;
 use crate::models::{
     BusSchedule, DepotInfo, DepotVehicleInfo, DepotVehicleSummary, FleetOperationInfo,
-    MinimalVehicleData, RouteLastScheduleTime, VehicleData, VehicleDataWithRouteId,
-    VehicleOperationData, WaybillStatus,
+    MinimalVehicleData, RouteLastScheduleTime, ServiceTierType, VehicleData,
+    VehicleDataWithRouteId, VehicleOperationData, WaybillStatus,
 };
 use crate::services::depot_monitoring::{
     self, CrewPage, DepotDayRequest, DepotOverview, RoutePage, WaybillPage,
@@ -181,6 +181,21 @@ pub trait VehicleDataReader: Send + Sync {
         waybill_no: &str,
         trip_number: i32,
     ) -> AppResult<Vec<ScheduledTrip>>;
+
+    /// Per-route tiers seen among currently online/upcoming waybills. `Ok(empty)` for mocks.
+    async fn get_applicable_service_tiers_by_route(
+        &self,
+    ) -> AppResult<HashMap<String, Vec<ServiceTierType>>> {
+        Ok(HashMap::new())
+    }
+    /// A route's configured tier via bus_route.bus_service_type_id, merged into the live
+    /// snapshot by `resolve_live_applicable_tiers`. `Ok(empty)` when none is configured.
+    async fn get_configured_service_tiers(
+        &self,
+        _route_ids: &[String],
+    ) -> AppResult<HashMap<String, ServiceTierType>> {
+        Ok(HashMap::new())
+    }
     async fn warm_schedule_snapshot(&self) {}
     async fn get_routes_served_today(&self) -> AppResult<Vec<RouteLastScheduleTime>>;
 
@@ -387,6 +402,16 @@ mod tests {
     }
 }
 
+// bus_service_type id -> tier name. No gtfs dimension: the replica mirrors Chennai's own
+// operator DB and carries nothing else. 6h TTL, same rationale as operator.rs's sibling cache.
+struct ConfiguredTierNameCache {
+    by_id: HashMap<i64, Option<ServiceTierType>>,
+    loaded_at: Option<SystemTime>,
+}
+
+const CONFIGURED_TIER_NAME_CACHE_SECS: u64 = 21600; // 6 hours
+const CONFIGURED_ROUTE_TIER_CACHE_SECS: u64 = 1800; // 30 minutes
+
 pub struct DBVehicleReader {
     pool: PgPool,
     cache: Arc<RwLock<HashMap<String, (VehicleDataWithRouteId, SystemTime)>>>,
@@ -398,6 +423,9 @@ pub struct DBVehicleReader {
     schedule_snapshot: ScheduleSnapshotCache,
     routes_served_today_cache: Arc<RwLock<RoutesServedTodayCache>>,
     routes_served_today_cache_duration: Duration,
+    // bus_route.bus_service_type_id cache: route_id -> (id | None, loaded_at).
+    configured_route_tier_cache: Arc<RwLock<HashMap<String, (Option<i64>, SystemTime)>>>,
+    configured_tier_name_cache: Arc<RwLock<ConfiguredTierNameCache>>,
 }
 
 impl DBVehicleReader {
@@ -419,6 +447,11 @@ impl DBVehicleReader {
             schedule_snapshot: ScheduleSnapshotCache::new(SCHEDULE_SNAPSHOT_TTL),
             routes_served_today_cache: Arc::new(RwLock::new(RoutesServedTodayCache { data: None })),
             routes_served_today_cache_duration: Duration::from_secs(1800), // 30 minutes TTL
+            configured_route_tier_cache: Arc::new(RwLock::new(HashMap::new())),
+            configured_tier_name_cache: Arc::new(RwLock::new(ConfiguredTierNameCache {
+                by_id: HashMap::new(),
+                loaded_at: None,
+            })),
         }
     }
 
@@ -445,6 +478,77 @@ impl DBVehicleReader {
                     })
             })
             .await
+    }
+
+    // Batched raw read of bus_route.bus_service_type_id.
+    async fn fetch_configured_route_tier_ids(
+        &self,
+        route_ids: &[String],
+    ) -> AppResult<Vec<(String, Option<i64>)>> {
+        if route_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query_as::<_, (String, Option<i64>)>(
+            "SELECT route_id::text, bus_service_type_id \
+             FROM bus_route \
+             WHERE deleted = false AND route_id::text = ANY($1)",
+        )
+        .bind(route_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::DbError(format!("fetch_configured_route_tier_ids: {}", e)))
+    }
+
+    // bus_service_type has no gtfs_id column -- the replica mirrors Chennai's own operator
+    // DB and carries nothing else -- so this cache has no per-gtfs dimension either.
+    async fn get_configured_tier_name_map(
+        &self,
+    ) -> AppResult<HashMap<i64, Option<ServiceTierType>>> {
+        {
+            let cache = self.configured_tier_name_cache.read().await;
+            if let Some(ts) = cache.loaded_at {
+                if ts.elapsed().unwrap_or_default()
+                    < Duration::from_secs(CONFIGURED_TIER_NAME_CACHE_SECS)
+                {
+                    return Ok(cache.by_id.clone());
+                }
+            }
+        }
+
+        let rows = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT service_type_id, service_type_name FROM bus_service_type WHERE deleted = false",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::DbError(format!("get_configured_tier_name_map: {}", e)))?;
+
+        let map: HashMap<i64, Option<ServiceTierType>> = rows
+            .into_iter()
+            .map(|(id, name)| {
+                let tier = name.as_deref().and_then(|n| {
+                    serde_json::from_value::<ServiceTierType>(serde_json::Value::String(
+                        n.to_string(),
+                    ))
+                    .ok()
+                });
+                if tier.is_none() {
+                    if let Some(n) = name.as_deref() {
+                        if !n.trim().is_empty() {
+                            warn!(
+                                "get_configured_tier_name_map: service_type_name '{}' (id {}) did not parse to ServiceTierType; cached as None for {}s",
+                                n, id, CONFIGURED_TIER_NAME_CACHE_SECS
+                            );
+                        }
+                    }
+                }
+                (id, tier)
+            })
+            .collect();
+
+        let mut cache = self.configured_tier_name_cache.write().await;
+        cache.by_id = map.clone();
+        cache.loaded_at = Some(SystemTime::now());
+        Ok(map)
     }
 
     async fn get_cached_vehicle_data(
@@ -2605,6 +2709,80 @@ impl VehicleDataReader for DBVehicleReader {
                 ..t.to_scheduled()
             })
             .collect())
+    }
+
+    async fn get_applicable_service_tiers_by_route(
+        &self,
+    ) -> AppResult<HashMap<String, Vec<ServiceTierType>>> {
+        let snapshot = self.schedule_snapshot().await?;
+        let by_route = snapshot.applicable_service_types_by_route();
+        let mut result = HashMap::with_capacity(by_route.len());
+        for (route_id, names) in by_route {
+            let tiers = crate::models::dedupe_service_tiers(names);
+            if !tiers.is_empty() {
+                result.insert(route_id, tiers);
+            }
+        }
+        Ok(result)
+    }
+
+    async fn get_configured_service_tiers(
+        &self,
+        route_ids: &[String],
+    ) -> AppResult<HashMap<String, ServiceTierType>> {
+        if route_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut resolved_ids: HashMap<String, Option<i64>> =
+            HashMap::with_capacity(route_ids.len());
+        let mut to_fetch: Vec<String> = Vec::new();
+
+        {
+            let cache = self.configured_route_tier_cache.read().await;
+            for route_id in route_ids {
+                match cache.get(route_id) {
+                    Some((v, ts))
+                        if ts.elapsed().unwrap_or_default()
+                            < Duration::from_secs(CONFIGURED_ROUTE_TIER_CACHE_SECS) =>
+                    {
+                        resolved_ids.insert(route_id.clone(), *v);
+                    }
+                    _ => to_fetch.push(route_id.clone()),
+                }
+            }
+        }
+
+        if !to_fetch.is_empty() {
+            let rows = self.fetch_configured_route_tier_ids(&to_fetch).await?;
+            let returned: HashMap<String, Option<i64>> = rows.into_iter().collect();
+            let now = SystemTime::now();
+            let mut cache = self.configured_route_tier_cache.write().await;
+            for route_id in &to_fetch {
+                let value = returned.get(route_id).copied().unwrap_or(None);
+                cache.insert(route_id.clone(), (value, now));
+                resolved_ids.insert(route_id.clone(), value);
+            }
+        }
+
+        if !resolved_ids.values().any(|v| v.is_some()) {
+            return Ok(HashMap::new());
+        }
+
+        let name_map = self.get_configured_tier_name_map().await?;
+        if name_map.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        let mut result = HashMap::with_capacity(resolved_ids.len());
+        for (route_id, opt_id) in resolved_ids {
+            if let Some(id) = opt_id {
+                if let Some(Some(tier)) = name_map.get(&id) {
+                    result.insert(route_id, tier.clone());
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn get_vehicles_by_service_tier(
