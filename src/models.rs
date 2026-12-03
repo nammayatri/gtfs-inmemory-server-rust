@@ -223,13 +223,6 @@ impl<'de> Deserialize<'de> for ServiceTierType {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteServiceTierRecord {
-    pub gtfs_id: String,
-    pub route_id: String,
-    pub servicetier: ServiceTierType,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow, ToSchema)]
 pub struct VehicleData {
     pub waybill_id: String,

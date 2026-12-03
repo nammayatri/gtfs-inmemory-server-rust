@@ -1,23 +1,15 @@
 use crate::services::gtfs_service::GTFSService;
+use crate::services::route_service_tiers::read_route_service_tiers_csv;
 use crate::tools::error::{AppError, AppResult};
 use chrono::{DateTime, Utc};
-use csv::ReaderBuilder;
 use once_cell::sync::Lazy;
 use reqwest::{Method, Url};
 use serde::{Deserialize, Serialize};
 use shared::tools::callapi::{call_api, Protocol};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::fs::File;
-use tokio::io::AsyncReadExt;
 use tokio::sync::RwLock;
 use tracing::{error, info, warn};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct RouteServiceTierMapping {
-    route_id: String,
-    service_tier_type: String,
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ExternalApiVehicle {
@@ -310,7 +302,7 @@ impl ChaloVehicleCache {
         }
 
         // Load route service tier mapping
-        let route_mapping = Self::load_route_service_tier_mapping().await?;
+        let route_mapping = Self::load_route_service_tier_mapping(gtfs_id).await;
 
         let mut cache = self.cache.write().await;
         let city_cache = cache
@@ -376,41 +368,14 @@ impl ChaloVehicleCache {
         Ok(())
     }
 
-    pub async fn load_route_service_tier_mapping() -> AppResult<HashMap<String, String>> {
-        let file_path = "./assets/route_service_tier_mapping.csv";
-        let mut file = match File::open(file_path).await {
-            Ok(file) => file,
-            Err(e) => {
-                warn!("route_service_tier_mapping.csv file not found: {}, proceeding without service tier mapping", e);
-                return Ok(HashMap::new());
-            }
-        };
-
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)
+    pub async fn load_route_service_tier_mapping(gtfs_id: &str) -> HashMap<String, String> {
+        read_route_service_tiers_csv()
             .await
-            .map_err(|e| AppError::Internal(format!("Failed to read CSV file: {}", e)))?;
-
-        let mut reader = ReaderBuilder::new()
-            .has_headers(true)
-            .from_reader(contents.as_bytes());
-
-        let mut mapping = HashMap::new();
-        for result in reader.deserialize() {
-            match result {
-                Ok(record) => {
-                    let record: RouteServiceTierMapping = record;
-                    // Filter by gtfs_id if the CSV has a gtfs_id column, otherwise include all
-                    // For now, we'll include all records and filter by route_id matching
-                    mapping.insert(record.route_id, record.service_tier_type);
-                }
-                Err(e) => {
-                    error!("Error parsing CSV row: {}", e);
-                }
-            }
-        }
-
-        Ok(mapping)
+            .remove(gtfs_id)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(route_id, tiers)| tiers.into_iter().next().map(|tier| (route_id, tier)))
+            .collect()
     }
 
     pub async fn start_background_update_task(self: Arc<Self>) {

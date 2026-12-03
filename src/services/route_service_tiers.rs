@@ -16,6 +16,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(3600);
 const RETRY_AFTER_FAILURE: Duration = Duration::from_secs(300);
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const EXTERNAL_GTFS_ID: &str = "chennai_bus";
+const ROUTE_SERVICE_TIERS_CSV: &str = "./assets/route_service_tiers.csv";
 
 pub(crate) const EXTERNAL_ROUTE_SERVICE_TYPES_QUERY: &str = r#"
     WITH w AS MATERIALIZED (
@@ -111,7 +112,15 @@ pub struct RouteServiceTypeRow {
     pub waybill_count: i64,
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct RouteServiceTiersCsvRow {
+    gtfs_id: String,
+    route_id: String,
+    service_tiers: String,
+}
+
 type TiersByRoute = HashMap<String, Vec<ServiceTierType>>;
+pub type CsvTiersByGtfs = HashMap<String, HashMap<String, Vec<String>>>;
 
 #[derive(Default)]
 pub struct RouteServiceTiers {
@@ -237,6 +246,7 @@ impl RouteServiceTiers {
                 next.insert(gtfs_id.clone(), prior.clone());
             }
         }
+        add_csv_tiers(&mut next, read_route_service_tiers_csv().await);
         self.by_gtfs.store(Arc::new(next));
         info!(
             "route service tiers refreshed in {:?}, {} feeds failed",
@@ -270,17 +280,14 @@ pub fn build_tiers(gtfs_id: &str, mut rows: Vec<RouteServiceTypeRow>) -> TiersBy
     let mut unknown: HashSet<String> = HashSet::new();
     let mut tiers: TiersByRoute = HashMap::new();
     for row in rows {
-        let parsed = serde_json::from_value::<ServiceTierType>(serde_json::Value::String(
-            row.service_type.clone(),
-        ));
-        match parsed {
-            Ok(tier) => {
+        match parse_service_tier(&row.service_type) {
+            Some(tier) => {
                 let route_tiers = tiers.entry(row.route_id).or_default();
                 if !route_tiers.contains(&tier) {
                     route_tiers.push(tier);
                 }
             }
-            Err(_) => {
+            None => {
                 if unknown.insert(row.service_type.clone()) {
                     warn!(
                         "route service tiers {}: unknown service_type '{}', skipped",
@@ -293,6 +300,65 @@ pub fn build_tiers(gtfs_id: &str, mut rows: Vec<RouteServiceTypeRow>) -> TiersBy
     tiers
 }
 
+pub fn parse_service_tier(raw: &str) -> Option<ServiceTierType> {
+    serde_json::from_value::<ServiceTierType>(serde_json::Value::String(raw.to_string())).ok()
+}
+
+pub async fn read_route_service_tiers_csv() -> CsvTiersByGtfs {
+    let contents = match tokio::fs::read_to_string(ROUTE_SERVICE_TIERS_CSV).await {
+        Ok(contents) => contents,
+        Err(e) => {
+            warn!(
+                "{} not readable ({}), proceeding without route service tiers",
+                ROUTE_SERVICE_TIERS_CSV, e
+            );
+            return HashMap::new();
+        }
+    };
+    let mut by_gtfs: CsvTiersByGtfs = HashMap::new();
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(true)
+        .from_reader(contents.as_bytes());
+    for result in reader.deserialize::<RouteServiceTiersCsvRow>() {
+        match result {
+            Ok(row) => {
+                let tiers = row
+                    .service_tiers
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_string)
+                    .collect();
+                by_gtfs
+                    .entry(row.gtfs_id.trim().to_string())
+                    .or_default()
+                    .insert(row.route_id.trim().to_string(), tiers);
+            }
+            Err(e) => error!("Error parsing route service tiers CSV row: {}", e),
+        }
+    }
+    by_gtfs
+}
+
+pub fn add_csv_tiers(by_gtfs: &mut HashMap<String, TiersByRoute>, csv_tiers: CsvTiersByGtfs) {
+    for (gtfs_id, routes) in csv_tiers {
+        let tiers_by_route = by_gtfs.entry(gtfs_id.clone()).or_default();
+        for (route_id, raw_tiers) in routes {
+            let route_tiers = tiers_by_route.entry(route_id.clone()).or_default();
+            for raw in raw_tiers {
+                match parse_service_tier(&raw) {
+                    Some(tier) if !route_tiers.contains(&tier) => route_tiers.push(tier),
+                    Some(_) => {}
+                    None => warn!(
+                        "route service tiers CSV {}:{}: unknown service tier '{}', skipped",
+                        gtfs_id, route_id, raw
+                    ),
+                }
+            }
+        }
+    }
+}
+
 pub fn merge_tiers(
     route_tier: Option<&ServiceTierType>,
     waybill_tiers: &[ServiceTierType],
@@ -303,7 +369,7 @@ pub fn merge_tiers(
             tiers.push(tier.clone());
         }
     }
-    (tiers.len() >= 2).then_some(tiers)
+    (!tiers.is_empty()).then_some(tiers)
 }
 
 #[cfg(test)]
@@ -338,15 +404,46 @@ mod tests {
     }
 
     #[test]
-    fn merge_tiers_needs_two_distinct_tiers_and_keeps_route_tier_first() {
-        assert_eq!(merge_tiers(None, &[]), None);
-        assert_eq!(merge_tiers(Some(&ServiceTierType::Ordinary), &[]), None);
-        assert_eq!(
-            merge_tiers(
-                Some(&ServiceTierType::Ordinary),
-                &[ServiceTierType::Ordinary]
+    fn add_csv_tiers_appends_after_waybill_tiers_and_dedupes() {
+        let mut by_gtfs: HashMap<String, TiersByRoute> = HashMap::from([(
+            "chennai_bus".to_string(),
+            HashMap::from([("1".to_string(), vec![ServiceTierType::Executive])]),
+        )]);
+        let csv_tiers: CsvTiersByGtfs = HashMap::from([
+            (
+                "chennai_bus".to_string(),
+                HashMap::from([(
+                    "1".to_string(),
+                    vec![
+                        "AC".to_string(),
+                        "Deluxe".to_string(),
+                        "Hovercraft".to_string(),
+                    ],
+                )]),
             ),
-            None
+            (
+                "kolkata_bus".to_string(),
+                HashMap::from([("2".to_string(), vec!["SHUTTLE".to_string()])]),
+            ),
+        ]);
+        add_csv_tiers(&mut by_gtfs, csv_tiers);
+        assert_eq!(
+            by_gtfs["chennai_bus"]["1"],
+            vec![ServiceTierType::Executive, ServiceTierType::Ac]
+        );
+        assert_eq!(by_gtfs["kolkata_bus"]["2"], vec![ServiceTierType::SHUTTLE]);
+    }
+
+    #[test]
+    fn merge_tiers_lists_every_distinct_tier_with_route_tier_first() {
+        assert_eq!(merge_tiers(None, &[]), None);
+        assert_eq!(
+            merge_tiers(Some(&ServiceTierType::SHUTTLE), &[]),
+            Some(vec![ServiceTierType::SHUTTLE])
+        );
+        assert_eq!(
+            merge_tiers(Some(&ServiceTierType::SHUTTLE), &[ServiceTierType::SHUTTLE]),
+            Some(vec![ServiceTierType::SHUTTLE])
         );
         assert_eq!(
             merge_tiers(

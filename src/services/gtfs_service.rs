@@ -2,18 +2,18 @@ use crate::environment::AppConfig;
 use crate::models::{
     cast_vehicle_type, clean_identifier, default_location_type, CachedDataResponse,
     ClusterRouteConnection, GTFSData, GTFSRouteData, GTFSStop, GTFSStopData, LatLong, NandiPattern,
-    NandiPatternDetails, NandiRoutesRes, PlatformInfo, ProviderStopCodeRecord,
-    RouteServiceTierRecord, RouteStopMapping, SeatLayoutMappingRecord, ServiceTierType,
-    StaticFleetInfo, StaticFleetInfoRecord, StopGeojson, StopGeojsonRecord, StopRegionalNameRecord,
-    SuburbanStopInfo, SuburbanStopInfoRecord,
+    NandiPatternDetails, NandiRoutesRes, PlatformInfo, ProviderStopCodeRecord, RouteStopMapping,
+    SeatLayoutMappingRecord, ServiceTierType, StaticFleetInfo, StaticFleetInfoRecord, StopGeojson,
+    StopGeojsonRecord, StopRegionalNameRecord, SuburbanStopInfo, SuburbanStopInfoRecord,
 };
 use crate::models::{GTFSAlternateStopData, TripDetails, TripStopDetail};
-use crate::services::chalo_vehicle_cache::{chalo_gtfs_ids, ChaloVehicleCache};
+use crate::services::chalo_vehicle_cache::chalo_gtfs_ids;
 use crate::services::gtfs_db_source::{
     is_fare_stage_dict, overlays_from_patterns, parse_headsign_stage, plan_feed_actions, DbTrip,
     DbTrips, FeedAction, GtfsDbSource, TripOverlay,
 };
 use crate::services::operator::{is_supported_operator_gtfs_id, OperatorService};
+use crate::services::route_service_tiers;
 use crate::services::webhook;
 use crate::tools::error::{AppError, AppResult};
 use arc_swap::ArcSwap;
@@ -1240,81 +1240,28 @@ impl GTFSService {
     async fn read_route_service_tiers_csv(
         &self,
     ) -> AppResult<HashMap<String, HashMap<String, ServiceTierType>>> {
-        let file_path = "./assets/route_service_tiers.csv";
-
-        let mut file = match File::open(file_path).await {
-            Ok(file) => file,
-            Err(_) => {
-                warn!("route_service_tiers.csv file not found, proceeding without route service tiers");
-                return Ok(HashMap::new());
-            }
-        };
-
-        let mut contents = String::new();
-        file.read_to_string(&mut contents)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read CSV file: {}", e)))?;
-
-        let mut reader = ReaderBuilder::new()
-            .has_headers(true)
-            .from_reader(contents.as_bytes());
-
-        let mut route_service_tiers_by_gtfs = HashMap::new();
-
-        for result in reader.deserialize() {
-            match result {
-                Ok(record) => {
-                    let csv_record: RouteServiceTierRecord = record;
-                    let inner = route_service_tiers_by_gtfs
-                        .entry(csv_record.gtfs_id)
-                        .or_insert_with(HashMap::new);
-                    inner.insert(csv_record.route_id, csv_record.servicetier);
-                }
-                Err(e) => {
-                    error!("Error parsing route service tiers CSV row: {}", e);
-                }
-            }
-        }
-
-        let chalo_tiers = Self::chalo_route_tiers().await;
-        for gtfs_id in chalo_gtfs_ids() {
+        let mut route_service_tiers_by_gtfs: HashMap<String, HashMap<String, ServiceTierType>> =
+            HashMap::new();
+        for (gtfs_id, routes) in route_service_tiers::read_route_service_tiers_csv().await {
             let inner = route_service_tiers_by_gtfs
-                .entry(gtfs_id.to_string())
-                .or_insert_with(HashMap::new);
-            for (route_id, tier) in &chalo_tiers {
-                inner
-                    .entry(route_id.clone())
-                    .or_insert_with(|| tier.clone());
+                .entry(gtfs_id.clone())
+                .or_default();
+            for (route_id, tiers) in routes {
+                let Some(first) = tiers.first() else {
+                    continue;
+                };
+                match route_service_tiers::parse_service_tier(first) {
+                    Some(tier) => {
+                        inner.insert(route_id, tier);
+                    }
+                    None => error!(
+                        "route service tiers CSV {}:{}: unknown service tier '{}'",
+                        gtfs_id, route_id, first
+                    ),
+                }
             }
         }
         Ok(route_service_tiers_by_gtfs)
-    }
-
-    async fn chalo_route_tiers() -> HashMap<String, ServiceTierType> {
-        let mapping = match ChaloVehicleCache::load_route_service_tier_mapping().await {
-            Ok(m) => m,
-            Err(e) => {
-                warn!("Chalo route tier mapping unavailable: {}", e);
-                return HashMap::new();
-            }
-        };
-        mapping
-            .into_iter()
-            .filter_map(|(route_id, tier)| {
-                match serde_json::from_value::<ServiceTierType>(serde_json::Value::String(
-                    tier.clone(),
-                )) {
-                    Ok(t) => Some((route_id, t)),
-                    Err(_) => {
-                        warn!(
-                            "Chalo route {} has unknown service tier '{}'",
-                            route_id, tier
-                        );
-                        None
-                    }
-                }
-            })
-            .collect()
     }
 
     async fn read_seat_layout_mapping_csv(
@@ -1556,9 +1503,14 @@ impl GTFSService {
         &self,
         routes_by_gtfs: &mut HashMap<String, HashMap<String, NandiRoutesRes>>,
     ) {
-        let chalo_tiers = Self::chalo_route_tiers().await;
+        let csv_tiers = self
+            .read_route_service_tiers_csv()
+            .await
+            .unwrap_or_default();
         for gtfs_id in chalo_gtfs_ids() {
-            if let Some(routes) = routes_by_gtfs.get_mut(*gtfs_id) {
+            if let (Some(routes), Some(chalo_tiers)) =
+                (routes_by_gtfs.get_mut(*gtfs_id), csv_tiers.get(*gtfs_id))
+            {
                 for (route_id, route) in routes.iter_mut() {
                     if route.service_tier_type.is_none() {
                         route.service_tier_type = chalo_tiers.get(route_id).cloned();
@@ -4887,9 +4839,13 @@ mod tests {
 
     #[tokio::test]
     async fn chalo_route_tiers_split_route_18_by_tier() {
-        let tiers = GTFSService::chalo_route_tiers().await;
-        assert_eq!(tiers.get("fSmhjvrz"), Some(&ServiceTierType::Ac));
-        assert_eq!(tiers.get("fPLgfoJH"), Some(&ServiceTierType::NonAc));
+        let tiers = route_service_tiers::read_route_service_tiers_csv().await;
+        let bhubaneshwar = &tiers["bhubaneshwar_bus"];
+        assert_eq!(bhubaneshwar.get("fSmhjvrz"), Some(&vec!["AC".to_string()]));
+        assert_eq!(
+            bhubaneshwar.get("fPLgfoJH"),
+            Some(&vec!["NON_AC".to_string()])
+        );
     }
 
     // ------------------------------------------------- station -> platforms map
