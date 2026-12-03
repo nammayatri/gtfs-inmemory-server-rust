@@ -93,6 +93,7 @@ in {
 
  enable_schedule_reconciliation=True,
  route_schedule_drop_past_trips=True,
+ route_service_tiers_window_days = 15,
  gps_processor_url = None Text,
  operator_gtfs_ids = Some [ "chennai_bus", "kolkata_bus", "patna_bus" ],
  internal_only_gtfs_ids = Some [ "kolkata_bus", "patna_bus" ],

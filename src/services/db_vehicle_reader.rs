@@ -15,6 +15,9 @@ use crate::models::{
 use crate::services::depot_monitoring::{
     self, CrewPage, DepotDayRequest, DepotOverview, RoutePage, WaybillPage,
 };
+use crate::services::route_service_tiers::{
+    RouteServiceTypeRow, EXTERNAL_ROUTE_SERVICE_TYPES_QUERY,
+};
 use crate::services::schedule_snapshot::{
     ScheduleSnapshot, ScheduleSnapshotCache, ScheduleTripRow, ScheduledTrip, SCHEDULE_SNAPSHOT_TTL,
 };
@@ -182,6 +185,12 @@ pub trait VehicleDataReader: Send + Sync {
         trip_number: i32,
     ) -> AppResult<Vec<ScheduledTrip>>;
     async fn warm_schedule_snapshot(&self) {}
+    async fn get_route_service_types(
+        &self,
+        _cutoff_duty_date: &str,
+    ) -> AppResult<Vec<RouteServiceTypeRow>> {
+        Ok(Vec::new())
+    }
     async fn get_routes_served_today(&self) -> AppResult<Vec<RouteLastScheduleTime>>;
 
     /// Service type only: same waybill priority as `get_vehicle_data`, without the trip/schedule queries.
@@ -1565,6 +1574,17 @@ impl DBVehicleReader {
 impl VehicleDataReader for DBVehicleReader {
     async fn warm_schedule_snapshot(&self) {
         let _ = self.schedule_snapshot().await;
+    }
+
+    async fn get_route_service_types(
+        &self,
+        cutoff_duty_date: &str,
+    ) -> AppResult<Vec<RouteServiceTypeRow>> {
+        sqlx::query_as::<_, RouteServiceTypeRow>(EXTERNAL_ROUTE_SERVICE_TYPES_QUERY)
+            .bind(cutoff_duty_date)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::Internal(format!("Database query failed: {}", e)))
     }
 
     async fn depot_waybills(&self, request: &DepotDayRequest) -> AppResult<WaybillPage> {

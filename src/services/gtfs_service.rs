@@ -1470,6 +1470,7 @@ impl GTFSService {
                 start_point: route.start_point,
                 end_point: route.end_point,
                 service_tier_type,
+                applicable_service_types: None,
                 encoded_polyline: None,
                 // Preprocessed input never carries one (None here already); a DB
                 // feed's gtfs_route.route_tag (set by GtfsDbSource::load_feed)
