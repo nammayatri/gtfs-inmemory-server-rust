@@ -78,6 +78,13 @@ async fn main() -> anyhow::Result<()> {
         error!("schedule snapshots not warmed within 10s, they load on first request");
     }
 
+    app_state.route_service_tiers.clone().spawn_refresh(
+        app_state.db_vehicle_reader.clone(),
+        app_state.db_vehicle_reader_internal.clone(),
+        app_state.gtfs_service.clone(),
+        app_state.config.route_service_tiers_window_days,
+    );
+
     // Start background polling task if enabled
     if polling_enabled {
         let gtfs_service_clone = app_state.gtfs_service.clone();

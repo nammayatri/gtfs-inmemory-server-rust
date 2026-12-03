@@ -23,6 +23,7 @@ use crate::services::{
     metro_graph::MetroGraph,
     operator::{DBOperatorService, MockOperatorService, OperatorService},
     osrtc_station_cache::OsrtcStationCache,
+    route_service_tiers::RouteServiceTiers,
     service_hopper::{load_all as load_service_hopper, FeedHoppers},
     trip_service::TripService,
 };
@@ -137,6 +138,8 @@ pub struct AppConfig {
     pub repeater_stuck_lock_timeout_secs: i64,
     #[serde(default = "default_route_schedule_drop_past_trips")]
     pub route_schedule_drop_past_trips: bool,
+    #[serde(default = "default_route_service_tiers_window_days")]
+    pub route_service_tiers_window_days: i64,
     #[serde(default)]
     pub gps_processor_url: Option<String>,
     #[serde(default)]
@@ -353,6 +356,10 @@ fn default_route_schedule_drop_past_trips() -> bool {
     false
 }
 
+fn default_route_service_tiers_window_days() -> i64 {
+    15
+}
+
 impl OtpConfig {
     pub fn find_instance_by_gtfs_id(&self, gtfs_id: &str) -> Option<&OtpInstance> {
         self.gtfs_id_based_instances
@@ -433,6 +440,7 @@ pub struct AppState {
     pub depot_manager_details: Arc<HashMap<String, crate::models::DepotManagerDetails>>,
     pub chennai_service_type_cache: Arc<RwLock<HashMap<String, (Instant, Option<String>)>>>,
     pub gps_segment_eta: Arc<GpsSegmentEtaClient>,
+    pub route_service_tiers: Arc<RouteServiceTiers>,
 }
 
 impl AppState {
@@ -677,6 +685,7 @@ impl AppState {
             depot_manager_details,
             chennai_service_type_cache: Arc::new(RwLock::new(HashMap::new())),
             gps_segment_eta,
+            route_service_tiers: Arc::new(RouteServiceTiers::new()),
         };
 
         Ok(app_state)

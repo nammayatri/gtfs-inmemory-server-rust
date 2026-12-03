@@ -13,6 +13,9 @@ use crate::models::{
     WaybillTripInfo,
 };
 use crate::services::operator::{is_supported_operator_gtfs_id, supported_operator_gtfs_ids};
+use crate::services::route_service_tiers::{
+    RouteServiceTypeRow, INTERNAL_ROUTE_SERVICE_TYPES_QUERY,
+};
 use crate::services::schedule_snapshot::{
     ScheduleSnapshot, ScheduleSnapshotCache, ScheduleTripRow, ScheduledTrip, SCHEDULE_SNAPSHOT_TTL,
 };
@@ -97,6 +100,14 @@ pub trait VehicleDataReaderInternal: Send + Sync {
         gtfs_id: &str,
     ) -> AppResult<Vec<ScheduledTrip>>;
     async fn warm_schedule_snapshots(&self) {}
+
+    async fn get_route_service_types(
+        &self,
+        _gtfs_id: &str,
+        _cutoff_duty_date: &str,
+    ) -> AppResult<Vec<RouteServiceTypeRow>> {
+        Ok(Vec::new())
+    }
 
     async fn get_routes_served_today(
         &self,
@@ -1247,6 +1258,19 @@ impl DBVehicleReaderInternal {
 
 #[async_trait]
 impl VehicleDataReaderInternal for DBVehicleReaderInternal {
+    async fn get_route_service_types(
+        &self,
+        gtfs_id: &str,
+        cutoff_duty_date: &str,
+    ) -> AppResult<Vec<RouteServiceTypeRow>> {
+        sqlx::query_as::<_, RouteServiceTypeRow>(INTERNAL_ROUTE_SERVICE_TYPES_QUERY)
+            .bind(cutoff_duty_date)
+            .bind(gtfs_id)
+            .fetch_all(self.pool()?)
+            .await
+            .map_err(|e| AppError::Internal(format!("Database query failed: {}", e)))
+    }
+
     async fn get_routes_served_today(
         &self,
         gtfs_id: &str,

@@ -485,10 +485,11 @@ pub async fn get_route(
     path: Path<(String, String)>,
 ) -> AppResult<HttpResponse> {
     let (gtfs_id, route_id) = path.into_inner();
-    let route = app_state
+    let mut route = app_state
         .gtfs_service
         .get_route(&gtfs_id, &route_id)
         .await?;
+    app_state.route_service_tiers.apply(&gtfs_id, &mut route);
     Ok(HttpResponse::Ok().json(route))
 }
 
@@ -507,10 +508,13 @@ pub async fn get_routes_by_ids(
 ) -> AppResult<HttpResponse> {
     let gtfs_id = path.into_inner();
     let route_ids = body.into_inner();
-    let routes = app_state
+    let mut routes = app_state
         .gtfs_service
         .get_routes_by_ids(&gtfs_id, route_ids)
         .await?;
+    app_state
+        .route_service_tiers
+        .apply_all(&gtfs_id, &mut routes);
     Ok(HttpResponse::Ok().json(routes))
 }
 
@@ -599,7 +603,10 @@ pub async fn get_manager_by_phone_number(
 )]
 pub async fn get_routes(app_state: Data<AppState>, path: Path<String>) -> AppResult<HttpResponse> {
     let gtfs_id = path.into_inner();
-    let routes = app_state.gtfs_service.get_routes(&gtfs_id).await?;
+    let mut routes = app_state.gtfs_service.get_routes(&gtfs_id).await?;
+    app_state
+        .route_service_tiers
+        .apply_all(&gtfs_id, &mut routes);
     Ok(HttpResponse::Ok().json(routes))
 }
 
@@ -4169,10 +4176,13 @@ pub async fn get_all_routes_by_ids(
     app_state: Data<AppState>,
     payload: Json<GetAllRoutesByIdsRequest>,
 ) -> AppResult<HttpResponse> {
-    let routes = app_state
+    let mut routes = app_state
         .gtfs_service
         .get_routes_by_ids(&payload.gtfs_id, payload.route_ids.clone())
         .await?;
+    app_state
+        .route_service_tiers
+        .apply_all(&payload.gtfs_id, &mut routes);
 
     Ok(HttpResponse::Ok().json(routes))
 }

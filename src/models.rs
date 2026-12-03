@@ -678,6 +678,12 @@ pub struct NandiRoutesRes {
     #[serde(rename = "serviceTierType")]
     pub service_tier_type: Option<ServiceTierType>,
     #[serde(
+        rename = "applicableServiceTypes",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub applicable_service_types: Option<Vec<ServiceTierType>>,
+    #[serde(
         rename = "encodedPolyline",
         default,
         skip_serializing_if = "Option::is_none"
