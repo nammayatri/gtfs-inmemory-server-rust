@@ -56,6 +56,7 @@ use crate::services::operator::QueryBody;
         // Bus Schedule
         routes::get_bus_route_schedule,
         routes::get_bus_trip_schedule,
+        routes::post_bus_trip_cancel,
         // Bulk
         routes::get_all_routes_by_ids,
         routes::get_all_stops_by_ids,
@@ -137,6 +138,7 @@ use crate::services::operator::QueryBody;
         models::VehicleData,
         models::BusSchedule,
         models::BusScheduleDetail,
+        models::BusTripCancelResponse,
         models::BusStopETA,
         models::StopCodeFromProviderStopCodeResponse,
         models::MemoryUsageStats,
