@@ -1238,6 +1238,12 @@ pub struct BusStopETA {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct BusTripCancelResponse {
+    pub found: bool,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BusScheduleDetail {
     pub eta: Vec<BusStopETA>,
     #[serde(rename = "vehicle_no")]

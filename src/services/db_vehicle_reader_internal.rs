@@ -43,6 +43,7 @@ const INTERNAL_SCHEDULE_SNAPSHOT_QUERY: &str = r#"
             AND bstd.trip_type <> 'dead-trip'
             AND bstd.deleted = false
             AND (l.status <> 'online' OR LOWER(COALESCE(bstd.status, 'active')) <> 'inactive')
+            AND (l.status <> 'online' OR NOT bstd.is_cancelled)
         WHERE l.is_flexi = false
         UNION ALL
         SELECT
@@ -59,6 +60,7 @@ const INTERNAL_SCHEDULE_SNAPSHOT_QUERY: &str = r#"
             AND bstf.gtfs_id = $1
             AND bstf.trip_type <> 'dead-trip'
             AND bstf.deleted = false
+            AND (l.status <> 'online' OR NOT bstf.is_cancelled)
         WHERE l.is_flexi = true
     )
     SELECT
@@ -125,6 +127,15 @@ pub trait VehicleDataReaderInternal: Send + Sync {
         destination_station_code: &str,
         eta_in_seconds: i32,
     ) -> AppResult<()>;
+
+    async fn cancel_trip(
+        &self,
+        _gtfs_id: &str,
+        _waybill_no: &str,
+        _trip_number: i32,
+    ) -> AppResult<bool> {
+        Ok(false)
+    }
 
     async fn get_waybill_metadata(
         &self,
@@ -863,6 +874,7 @@ impl DBVehicleReaderInternal {
                   AND trip_number >= {}
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                 ORDER BY trip_number ASC
                 "#,
                 trip_num
@@ -887,6 +899,7 @@ impl DBVehicleReaderInternal {
                 WHERE waybill_id::text = $1
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                 ORDER BY trip_number ASC
             "#
             .to_string()
@@ -945,6 +958,7 @@ impl DBVehicleReaderInternal {
                   AND trip_type != 'dead-trip'
                   AND deleted = false
                   AND LOWER(COALESCE(status, 'active')) <> 'inactive'
+                  AND is_cancelled = false
                 ORDER BY trip_number ASC
                 "#,
                 trip_num
@@ -974,11 +988,13 @@ impl DBVehicleReaderInternal {
                              AND is_active_trip = true
                              AND trip_type != 'dead-trip'
                              AND deleted = false
-                             AND LOWER(COALESCE(status, 'active')) <> 'inactive'),
+                             AND LOWER(COALESCE(status, 'active')) <> 'inactive'
+                             AND is_cancelled = false),
                           1))
                   AND trip_type != 'dead-trip'
                   AND deleted = false
                   AND LOWER(COALESCE(status, 'active')) <> 'inactive'
+                  AND is_cancelled = false
                 ORDER BY trip_number ASC
             "#
             .to_string()
@@ -1406,6 +1422,78 @@ impl VehicleDataReaderInternal for DBVehicleReaderInternal {
             eta_in_seconds,
         )
         .await
+    }
+
+    async fn cancel_trip(
+        &self,
+        gtfs_id: &str,
+        waybill_no: &str,
+        trip_number: i32,
+    ) -> AppResult<bool> {
+        let pool = self.pool()?;
+        let waybill: Option<(String, Option<String>, bool)> = sqlx::query_as(
+            r#"
+            SELECT waybill_id::text, schedule_trip_id::text, is_flexi
+            FROM waybills_internal
+            WHERE gtfs_id = $1
+              AND waybill_no = $2
+              AND status = 'online'
+              AND deleted = false
+            ORDER BY updated_at DESC NULLS LAST
+            LIMIT 1
+            "#,
+        )
+        .bind(gtfs_id)
+        .bind(waybill_no)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| AppError::DbError(format!("cancel_trip waybill lookup: {}", e)))?;
+
+        let Some((waybill_id, schedule_trip_id, is_flexi)) = waybill else {
+            return Ok(false);
+        };
+
+        let result = if is_flexi {
+            sqlx::query(
+                r#"
+                UPDATE bus_schedule_trip_flexi_internal
+                SET is_cancelled = true, is_active_trip = false, updated_at = now()
+                WHERE waybill_id::text = $1
+                  AND gtfs_id = $2
+                  AND trip_number = $3
+                  AND trip_type <> 'dead-trip'
+                  AND deleted = false
+                "#,
+            )
+            .bind(&waybill_id)
+            .bind(gtfs_id)
+            .bind(trip_number)
+            .execute(pool)
+            .await
+        } else {
+            let Some(schedule_trip_id) = schedule_trip_id else {
+                return Ok(false);
+            };
+            sqlx::query(
+                r#"
+                UPDATE bus_schedule_trip_detail_internal
+                SET is_cancelled = true, is_active_trip = false, updated_at = now()
+                WHERE schedule_trip_id::text = $1
+                  AND gtfs_id = $2
+                  AND trip_number = $3
+                  AND trip_type <> 'dead-trip'
+                  AND deleted = false
+                "#,
+            )
+            .bind(&schedule_trip_id)
+            .bind(gtfs_id)
+            .bind(trip_number)
+            .execute(pool)
+            .await
+        }
+        .map_err(|e| AppError::DbError(format!("cancel_trip update: {}", e)))?;
+
+        Ok(result.rows_affected() > 0)
     }
 
     async fn get_vehicle_service_type(

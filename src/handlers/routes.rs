@@ -24,11 +24,11 @@ use tracing::{error, info, warn};
 use crate::environment::AppState;
 use crate::graphql::TripQueryParams;
 use crate::models::{
-    BusScheduleDetail, BusScheduleDetails, DepotInfo, DepotVehicleInfo, FleetOperationInfo,
-    GTFSStop, IdValue, MemoryUsageStats, MinimalEmployee, NandiRoutesRes, RepeatWalkEntry,
-    RouteStopMapping, ScheduleTripRepeatConfig, StopCodeFromProviderStopCodeResponse, TripDetails,
-    UpdateWaybillDetailsBody, VehicleData, VehicleMetadataResponse, VehicleOperationData,
-    VehicleProperties, VehicleServiceTypeResponse,
+    BusScheduleDetail, BusScheduleDetails, BusTripCancelResponse, DepotInfo, DepotVehicleInfo,
+    FleetOperationInfo, GTFSStop, IdValue, MemoryUsageStats, MinimalEmployee, NandiRoutesRes,
+    RepeatWalkEntry, RouteStopMapping, ScheduleTripRepeatConfig,
+    StopCodeFromProviderStopCodeResponse, TripDetails, UpdateWaybillDetailsBody, VehicleData,
+    VehicleMetadataResponse, VehicleOperationData, VehicleProperties, VehicleServiceTypeResponse,
 };
 use crate::services::db_vehicle_reader::{
     chalo_gtfs_ids, filter_vehicles_by_status, is_chalo_gtfs_id,
@@ -220,6 +220,10 @@ pub fn create_routes(cfg: &mut actix_web::web::ServiceConfig) {
             .route(
                 "/bus-trip-schedule/{gtfs_id}/{waybill_no}/{trip_number}/{route_id}",
                 actix_web::web::get().to(get_bus_trip_schedule),
+            )
+            .route(
+                "/bus-trip-cancel/{gtfs_id}/{waybill_no}/{trip_number}",
+                actix_web::web::post().to(post_bus_trip_cancel),
             )
             .route(
                 "/route/{gtfs_id}/{route_id}",
@@ -3722,6 +3726,36 @@ async fn station_etas_for(
         .await
         .ok()
         .filter(|etas| !etas.is_empty())
+}
+
+#[utoipa::path(
+    post,
+    path = "/bus-trip-cancel/{gtfs_id}/{waybill_no}/{trip_number}",
+    tag = "Schedule",
+    params(
+        ("gtfs_id" = String, Path, description = "GTFS feed identifier"),
+        ("waybill_no" = String, Path, description = "Waybill number of an online internal waybill"),
+        ("trip_number" = i32, Path, description = "Trip number"),
+    ),
+    responses((status = 200, description = "Marks the trip cancelled until the waybill next goes online or is closed/audited; found is false when no online internal waybill has that trip", body = BusTripCancelResponse))
+)]
+pub async fn post_bus_trip_cancel(
+    app_state: Data<AppState>,
+    path: Path<(String, String, i32)>,
+) -> AppResult<HttpResponse> {
+    let (gtfs_id, waybill_no, trip_number) = path.into_inner();
+    let found = app_state
+        .db_vehicle_reader_internal
+        .cancel_trip(&gtfs_id, &waybill_no, trip_number)
+        .await?;
+    info!(
+        "bus-trip-cancel gtfs_id={} waybill_no={} trip_number={} found={}",
+        gtfs_id, waybill_no, trip_number, found
+    );
+    Ok(HttpResponse::Ok().json(BusTripCancelResponse {
+        found,
+        cancelled: found,
+    }))
 }
 
 #[utoipa::path(

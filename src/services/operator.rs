@@ -4115,7 +4115,7 @@ impl OperatorService for DBOperatorService {
         // set all is_active_trip to false and is_completed to false in bus_schedule_trip_detail_internal
         if (status == "closed" || status == "audited") && schedule_trip_id.is_some() {
             sqlx::query(
-                "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
+                "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false, is_cancelled = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
             )
             .bind(schedule_trip_id)
             .bind(gtfs_id)
@@ -4168,7 +4168,7 @@ impl OperatorService for DBOperatorService {
 
             if let Some(stid) = schedule_trip_id {
                 sqlx::query(
-                    "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
+                    "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false, is_cancelled = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
                 )
                 .bind(stid)
                 .bind(gtfs_id)
@@ -4259,7 +4259,7 @@ impl OperatorService for DBOperatorService {
 
             if let Some(stid) = schedule_trip_id {
                 sqlx::query(
-                    "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
+                    "UPDATE public.bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false, is_cancelled = false WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
                 )
                 .bind(stid)
                 .bind(gtfs_id)

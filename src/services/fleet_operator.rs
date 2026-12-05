@@ -604,7 +604,7 @@ impl DBFleetOperatorService {
         // is_completed must not leak into today's duty) before flipping online.
         if is_flexi {
             sqlx::query(
-                "UPDATE bus_schedule_trip_flexi_internal SET is_active_trip = false, is_completed = false
+                "UPDATE bus_schedule_trip_flexi_internal SET is_active_trip = false, is_completed = false, is_cancelled = false
                  WHERE waybill_id::text = $1 AND deleted = false",
             )
             .bind(&waybill_id)
@@ -613,7 +613,7 @@ impl DBFleetOperatorService {
             .map_err(|e| AppError::Internal(e.to_string()))?;
         } else if let Some(ref st_id) = schedule_trip_id {
             sqlx::query(
-                "UPDATE bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false
+                "UPDATE bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false, is_cancelled = false
                  WHERE schedule_trip_id::text = $1 AND deleted = false",
             )
             .bind(st_id)
@@ -652,6 +652,7 @@ impl DBFleetOperatorService {
                 WHERE waybill_id::text = $1
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                 ORDER BY trip_number
                 "#,
             )
@@ -676,6 +677,7 @@ impl DBFleetOperatorService {
                 WHERE schedule_trip_id::text = $1
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                   AND LOWER(COALESCE(status, 'active')) <> 'inactive'
                 ORDER BY trip_number
                 "#,
@@ -715,6 +717,7 @@ impl DBFleetOperatorService {
                 WHERE waybill_id::text = $1
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                 ORDER BY trip_number ASC
                 "#,
             )
@@ -745,6 +748,7 @@ impl DBFleetOperatorService {
                 WHERE schedule_trip_id::text = $1
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                   AND LOWER(COALESCE(status, 'active')) <> 'inactive'
                 ORDER BY trip_number ASC
                 "#,
@@ -775,6 +779,7 @@ impl DBFleetOperatorService {
                   AND trip_number = $2
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                 LIMIT 1
                 "#,
             )
@@ -796,6 +801,7 @@ impl DBFleetOperatorService {
                   AND trip_number = $2
                   AND trip_type != 'dead-trip'
                   AND deleted = false
+                  AND is_cancelled = false
                   AND LOWER(COALESCE(status, 'active')) <> 'inactive'
                 LIMIT 1
                 "#,
@@ -838,7 +844,7 @@ impl DBFleetOperatorService {
 
             if waybill.is_flexi {
                 sqlx::query(
-                    "UPDATE bus_schedule_trip_flexi_internal SET is_active_trip = false, is_completed = false
+                    "UPDATE bus_schedule_trip_flexi_internal SET is_active_trip = false, is_completed = false, is_cancelled = false
                      WHERE waybill_id::text = $1 AND deleted = false",
                 )
                 .bind(&waybill.waybill_id)
@@ -847,7 +853,7 @@ impl DBFleetOperatorService {
                 .map_err(|e| AppError::Internal(e.to_string()))?;
             } else if let Some(schedule_trip_id) = &waybill.schedule_trip_id {
                 sqlx::query(
-                    "UPDATE bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false
+                    "UPDATE bus_schedule_trip_detail_internal SET is_active_trip = false, is_completed = false, is_cancelled = false
                      WHERE schedule_trip_id::text = $1 AND deleted = false",
                 )
                 .bind(schedule_trip_id)
