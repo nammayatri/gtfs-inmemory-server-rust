@@ -948,6 +948,12 @@ fieldset.days { display: flex; flex-wrap: wrap; gap: 10px; border: 1px solid var
 .gps-trips-table tbody tr:hover, .gps-trips-table tbody tr.selected { background: var(--action-tint); }
 .gps-trips-table tbody tr.selected td { font-weight: 600; }
 .trip-swatch { display: inline-block; width: 18px; height: 5px; border-radius: 3px; vertical-align: middle; }
+/* every bus run, trip or not */
+.gps-runs-table td.passed { font-size: var(--fs-xs); color: var(--muted); }
+.gps-runs-table tbody tr.selected td.passed { font-weight: 400; color: var(--ink); }
+.chip.run-trip { background: var(--ok-tint); color: var(--ok); }
+.chip.run-other-way { background: var(--danger-tint); color: var(--danger); }
+.chip.run-off { background: #eceff0; color: var(--muted); }
 /* stages (docs section 18) */
 .stage-list { list-style: none; margin: 0; padding: 0; }
 .stage-list .key { min-width: 36px; }

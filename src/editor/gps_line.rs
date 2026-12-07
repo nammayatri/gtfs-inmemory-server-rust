@@ -601,6 +601,32 @@ pub struct RunCounts {
     pub runs_used: usize,
 }
 
+/// How many of `n` stops a run must pass, in order, to count.
+fn stops_needed(n: usize, p: &Params) -> usize {
+    ((n as f64 * p.stop_share).ceil() as usize).max(2)
+}
+
+/// A run as planar points and the time of each.
+type PlanarRun = (Vec<(f64, f64)>, Vec<i64>);
+
+/// A track's runs as step 3 looks at them: cleaned, split, their spikes
+/// dropped.
+fn prepared_runs(track: &Track, pl: &Planar, p: &Params) -> Vec<PlanarRun> {
+    let cleaned = clean(&track.pings, p.max_speed_kmh);
+    split_runs(&cleaned, pl, p)
+        .into_iter()
+        .map(|run| {
+            let all: Vec<(f64, f64)> = run.iter().map(|q| pl.xy((q.lat, q.lon))).collect();
+            let keep = despike(&all);
+            run.iter()
+                .zip(all)
+                .zip(keep)
+                .filter_map(|((q, xy), k)| k.then_some((xy, q.t)))
+                .unzip()
+        })
+        .collect()
+}
+
 /// Steps 3 of the pipeline: the runs of these tracks that pass the stops.
 pub fn select_runs(
     tracks: &[Track],
@@ -609,20 +635,11 @@ pub fn select_runs(
     p: &Params,
 ) -> (Vec<KeptRun>, RunCounts) {
     let stops_xy: Vec<(f64, f64)> = stops.iter().map(|s| pl.xy((s.lat, s.lon))).collect();
-    let need = ((stops.len() as f64 * p.stop_share).ceil() as usize).max(2);
+    let need = stops_needed(stops.len(), p);
     let mut kept = Vec::new();
     let mut counts = RunCounts::default();
     for track in tracks {
-        let cleaned = clean(&track.pings, p.max_speed_kmh);
-        for run in split_runs(&cleaned, pl, p) {
-            let all: Vec<(f64, f64)> = run.iter().map(|q| pl.xy((q.lat, q.lon))).collect();
-            let run: Vec<Ping> = run
-                .iter()
-                .zip(despike(&all))
-                .filter_map(|(q, k)| k.then_some(q.clone()))
-                .collect();
-            let xy: Vec<(f64, f64)> = run.iter().map(|q| pl.xy((q.lat, q.lon))).collect();
-            let ts: Vec<i64> = run.iter().map(|q| q.t).collect();
+        for (xy, ts) in prepared_runs(track, pl, p) {
             let ev = stop_events(&xy, &ts, &stops_xy, p.stop_radius_m);
             let found = chains(&ev, need, p.max_leg_s as f64);
             counts.runs_seen += found.len().max(1);
@@ -1146,6 +1163,68 @@ pub struct GpsTrip {
     pub stops_matched: usize,
     /// (lat, lon), from its first matched stop to its last.
     pub line: Vec<(f64, f64)>,
+}
+
+/// One run of a bus as its GPS saw it, trip or not (docs section 17.8): where
+/// it drove, and every stop it came within `stop_radius_m` of, in the order it
+/// passed them - which is what shows why a run was not a trip (it drove the
+/// other way, skipped a stop, or went somewhere else).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BusRun {
+    pub device: String,
+    /// Its first and last ping, unix seconds.
+    pub start: i64,
+    pub end: i64,
+    /// Indexes into the stops, in the order the bus passed them; a stop passed
+    /// twice is in it twice.
+    pub stops_passed: Vec<usize>,
+    /// How many trips [`gps_trips`] takes from it: 0 when it did not pass
+    /// enough of the stops in order.
+    pub trips: usize,
+    /// (lat, lon), simplified to [`RUN_SIMPLIFY_M`].
+    pub line: Vec<(f64, f64)>,
+}
+
+/// How far a run's drawn line may stray from its pings: enough to see which
+/// street it took, a few kilobytes a run.
+pub const RUN_SIMPLIFY_M: f64 = 8.0;
+
+/// Every run of these tracks - the ones [`gps_trips`] keeps and the ones it
+/// does not - in the order they started. No database, no network.
+pub fn bus_runs(tracks: &[Track], stops: &[Stop], p: &Params) -> Vec<BusRun> {
+    let Some(first) = stops.first() else {
+        return vec![];
+    };
+    let pl = Planar::around(first.lat, first.lon);
+    let stops_xy: Vec<(f64, f64)> = stops.iter().map(|s| pl.xy((s.lat, s.lon))).collect();
+    let need = stops_needed(stops.len(), p);
+    let mut out = Vec::new();
+    for track in tracks {
+        for (xy, ts) in prepared_runs(track, &pl, p) {
+            let (Some(&start), Some(&end)) = (ts.first(), ts.last()) else {
+                continue;
+            };
+            let mut ev = stop_events(&xy, &ts, &stops_xy, p.stop_radius_m);
+            let trips = chains(&ev, need, p.max_leg_s as f64).len();
+            ev.sort_by(|a, b| a.t.total_cmp(&b.t));
+            out.push(BusRun {
+                device: track.device.clone(),
+                start,
+                end,
+                stops_passed: ev.iter().map(|e| e.stop).collect(),
+                trips,
+                line: simplify(&xy, RUN_SIMPLIFY_M)
+                    .into_iter()
+                    .map(|q| {
+                        let (lat, lon) = pl.ll(q);
+                        ((lat * 1e6).round() / 1e6, (lon * 1e6).round() / 1e6)
+                    })
+                    .collect(),
+            });
+        }
+    }
+    out.sort_by(|a, b| a.start.cmp(&b.start).then(a.device.cmp(&b.device)));
+    out
 }
 
 /// Step 3 over tracks already read, for a day's trips: every run that passes
@@ -2060,6 +2139,7 @@ impl GpsLine {
                 .map(|(device, pings)| Track { device, pings })
                 .collect();
             let (trips, counts) = gps_trips(&tracks, q.stops, &s.params);
+            let runs = bus_runs(&tracks, q.stops, &s.params);
             let answer = json!({
                 "route_id": q.route_id,
                 "route_number": q.short_name.trim(),
@@ -2073,6 +2153,19 @@ impl GpsLine {
                     "first_stop_id": q.stops[t.first_stop].stop_id,
                     "last_stop_id": q.stops[t.last_stop].stop_id,
                     "encoded_polyline": osrm::encode_polyline(&t.line),
+                })).collect::<Vec<_>>(),
+                // every run, trip or not: where each bus drove, and the stops
+                // it passed in its own order (`n` counts from 1 along the route)
+                "runs": runs.iter().map(|r| json!({
+                    "device": r.device,
+                    "start": r.start,
+                    "end": r.end,
+                    "trips": r.trips,
+                    "stops_passed": r.stops_passed.iter().map(|&i| json!({
+                        "n": i + 1,
+                        "stop_id": q.stops[i].stop_id,
+                    })).collect::<Vec<_>>(),
+                    "encoded_polyline": osrm::encode_polyline(&r.line),
                 })).collect::<Vec<_>>(),
                 "evidence": {
                     "buses": buses.len(),
@@ -2535,6 +2628,51 @@ pub mod tests {
                 t0 + 3_600,
             ),
         ]
+    }
+
+    #[test]
+    fn every_run_is_shown_with_the_stops_it_passed_in_its_own_order() {
+        let truth = corridor();
+        let stops = stops_along(&truth, "S");
+        let mut rng = Rng::new(7);
+        let tracks = fleet(&truth, &mut rng);
+        let p = Params::default();
+        let runs = bus_runs(&tracks, &stops, &p);
+        let (trips, _) = gps_trips(&tracks, &stops, &p);
+
+        // the trips come out of these runs, and the runs that gave none are here too
+        assert_eq!(runs.iter().map(|r| r.trips).sum::<usize>(), trips.len());
+        assert!(runs.iter().any(|r| r.trips == 0), "{} runs", runs.len());
+        assert!(runs.windows(2).all(|w| w[0].start <= w[1].start));
+        for r in &runs {
+            assert!(r.start <= r.end);
+            assert!(r.line.len() >= 2, "{}: {:?}", r.device, r.line);
+            assert!(r.stops_passed.iter().all(|&i| i < stops.len()));
+        }
+
+        // a run that is a trip passed the stops first to last; the four that
+        // drove back passed the same stops last to first, and gave no trip
+        let forward = |r: &BusRun| r.stops_passed.windows(2).filter(|w| w[1] > w[0]).count();
+        let backward = |r: &BusRun| r.stops_passed.windows(2).filter(|w| w[1] < w[0]).count();
+        for r in runs.iter().filter(|r| r.trips > 0) {
+            assert!(
+                forward(r) > backward(r),
+                "{}: {:?}",
+                r.device,
+                r.stops_passed
+            );
+        }
+        let back: Vec<&BusRun> = runs
+            .iter()
+            .filter(|r| r.stops_passed.len() >= stops.len() / 2 && backward(r) > forward(r))
+            .collect();
+        assert_eq!(
+            back.len(),
+            4,
+            "{:?}",
+            back.iter().map(|r| &r.stops_passed).collect::<Vec<_>>()
+        );
+        assert!(back.iter().all(|r| r.trips == 0));
     }
 
     #[test]
