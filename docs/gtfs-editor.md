@@ -577,9 +577,9 @@ below). Every list is
 | GET | `/feeds` | `{items: [{gtfs_id, display_name, version, data_source, released_version, released_at, updated_at}], next_cursor: null}` |
 | GET | `/feeds/{g}/stops?q=&bbox=minLat,minLon,maxLat,maxLon&station=&limit=&cursor=` | `q` trigram on name, exact on id/code. `station=true` lists stations only; `station=<id>` lists that station's platforms. Item: the stop row (`stop_id, stop_code, name, lat, lon, location_type, parent_station, platform_code, description, cluster_id, regional_name, hindi_name, info_json, position_source, provenance, deleted, row_version, updated_at, updated_by`) + `route_count` + `platform_count` (a station's live platforms; 0 for a stop — section 11) |
 | GET | `/feeds/{g}/stops/{stop_id}` | the stop row + `route_count` + `platform_count` + `routes: [{route_id, short_name, long_name, sequence, stop_type, stage_no}]` + `children` (a station's platforms, each with `route_count`) + `nearby` (≤ 60 m, nearest first, each with `distance_m` and `route_count`) + `parent` (the station row, or null) |
-| GET | `/feeds/{g}/routes?q=&active=&limit=&cursor=&change_set=` | route row without the polyline + `has_polyline`, `stop_count` (served rows of stop order 1), `pattern_count` (its stop orders), `trip_count`. With `change_set`, the routes as that draft makes them (section 34) |
+| GET | `/feeds/{g}/routes?q=&active=&limit=&cursor=&change_set=` | route row without the polyline + `has_polyline`, `stop_count` (served rows of stop order 1), `pattern_count` (its stop orders), `trip_count` (the editor's trip tables), `served` (what GIMS serves passengers, section 35). With `change_set`, the routes as that draft makes them (section 34) |
 | GET | `/feeds/{g}/routes:export?route_ids=&action=&change_set=` | viewer+ → a zip of the CSV files the bulk import reads (`routes.csv`, `route_stops.csv` or `route_stages.csv`, `timing_profiles.csv`, `services.csv`, `route_trips.csv`, `README.txt`) for routes `route_ids` (a comma list; none: every live route), every row saying `action` `add` (the default) or `update`. `POST` the same path with `{route_ids?: [...], action?}` for more ids than an address holds. Section 34 |
-| GET | `/feeds/{g}/routes/{route_id}` | route row (`route_id, short_name, long_name, route_type, agency_id, color, text_color, encoded_polyline, polyline_source, service_type, provenance, deleted, row_version, …`) + `stop_count` + `rows_hash` + `rows: [{sequence, stop_id, stop_name, lat, lon, stop_deleted, parent_station, stop_type, stage_no, stage_name, marker_id, marker_name, marker_lat, marker_lon, stop_name_override, provider_id}]`. `stop_name` is the route's own spelling when it has one (`stop_name_override`), else the stop's name |
+| GET | `/feeds/{g}/routes/{route_id}` | route row (`route_id, short_name, long_name, route_type, agency_id, color, text_color, encoded_polyline, polyline_source, service_type, provenance, deleted, row_version, …`) + `stop_count` + `rows_hash` + `served` (section 35) + `rows: [{sequence, stop_id, stop_name, lat, lon, stop_deleted, parent_station, stop_type, stage_no, stage_name, marker_id, marker_name, marker_lat, marker_lon, stop_name_override, provider_id}]`. `stop_name` is the route's own spelling when it has one (`stop_name_override`), else the stop's name |
 | POST | `/feeds/{g}/routes/{route_id}/polyline:osrm?change_set=` | `{route_id, encoded_polyline, polyline_source: "osrm", waypoints, distance_m, saved: false}` — a proposal through the served stops and markers (of the draft, with `change_set`); not saved, add it as a `route` change. Asked of OSRM in chunks of at most 25 waypoints; a failure is 502 `osrm_failed` saying why and where (section 17.5) |
 | POST | `/feeds/{g}/routes/{route_id}/polyline:gps?change_set=` | `{route_id, encoded_polyline, polyline_source: "gps", saved: false, evidence}` — the path this route's buses drove over the last 7 days, snapped to roads (section 17); not saved, add it as a `route` change |
 | POST | `/feeds/{g}/polyline:road` | body `{points: [{lat, lon}, ...]}`, 2 to 25 points in order → `{encoded_polyline, points, distance_m}` — a road route through exactly those points, for a stretch of a line edited by hand (section 28); nothing read from the feed, nothing saved. Editor role. One OSRM request; a failure is 502 `osrm_failed` naming the point ("point 2 you placed"), no OSRM 503 `osrm_unavailable` |
@@ -6598,3 +6598,66 @@ with `add` under new ids (routes made whole, an inactive one inactive), with a
 draft, of every route, and its errors. `dev/ui_smoke.mjs --routes-page` runs
 the page against the mock: 5,567 routes paged, find, sort, tick, export, clone
 from a row and from the route's page, an id in use, and the draft's view.
+
+## 35. Whether passengers get a route (2026-12-07)
+
+Reported: route 221K (6737) said "This route is not in the published GTFS feed
+yet, so passengers do not see it" and "Trips: 0 live on 1 stop order", while the
+published chennai_bus feed (nandi 8f380a1, 2026-12-04) gave it 4 trips, and the
+data image prod GIMS runs (97f538) carries them. Both lines read the editor's
+own tables, and neither says what passengers get:
+
+- The notice tested `provenance.in_shipped_feed`, which nandi's
+  `seed_gtfs_editor.py` wrote once, when chennai_bus was seeded, and nothing
+  ever updates. Every route made in the editor since (221K and 21K among them)
+  carried the notice whatever the feed did.
+- The trip count is the route's rows in `gtfs_trip`. While a feed's
+  `trips_source` is `preprocessed` (chennai_bus's is) GIMS serves the nightly
+  build's trips (section 16.6), and those tables hold the 2026-10-06 import and
+  the edits made since: a route added after it has none there however many the
+  build gives it.
+
+### What the API says
+
+`GET /feeds/{g}/routes/{route_id}` and every item of `GET /feeds/{g}/routes`
+carry `served`, read from the data GIMS has loaded through the lookup the public
+`/route/{g}/{r}` uses (`src/editor/served.rs`):
+
+| `served` | meaning |
+|---|---|
+| `{"in_feed": true, "trip_count": n, "active": true}` | GIMS serves the route with `n` trips (a route the schedule does not run yet counts its one stub trip, which keeps it listed) |
+| `{"in_feed": true, "trip_count": n, "active": false}` | inactive: answered by its id, in no list (section 18.17) |
+| `{"in_feed": false, "trip_count": 0, "active": false}` | GIMS does not serve it: the published feed gives it no trips, so `GtfsDbSource::load_feed` drops it |
+| `null` | this API has no GIMS data to ask (an editor run on its own, the integration tests) |
+
+It is what the pod answering holds, so after a commit it follows GIMS's next
+poll, and after a release the pod's data image. With `change_set` the list's
+items still say what is served now: a route only the draft has is not served.
+
+### What the dashboard shows
+
+- The route's page shows the notice only when `served.in_feed` is false for an
+  active route; an inactive one has its own notice, and `null` shows none.
+- Its **Trips** line says what passengers get - "4 served to passengers", or
+  "None served to passengers" - and, when the editor's trip tables hold another
+  number, that number beneath ("The editor's trip tables hold 0, on 1 stop
+  order."). With `served` null it reads as before.
+- The routes page's **Trips** column is the served count, the tables' in its
+  tooltip (the tables' alone when `served` is null).
+- **Trips and timing**, on a feed whose `trips_source` is `preprocessed`, calls
+  its trips the editor's tables, not live, and says passengers get the nightly
+  build's - with the build's count for the route - until the feed's trips are
+  served from the tables.
+
+The mock (`dev/mock_server.py`) has no GIMS; it stands in for GIMS's data with
+the sample's `in_shipped_feed`: such a committed route is served with 10 trips,
+and any other is not.
+
+### Tests
+
+`src/editor/served.rs` (unit): a served, an unserved and an inactive route, and
+`null` without GIMS data. `tests/editor_routes_tools_flow.rs`: the list's items
+and the route's page carry `served: null` in an app without GIMS data.
+`dev/ui_smoke.mjs --served`: a served route's page (its count, the tables' count
+beneath, no notice), an unserved one's (the notice, none served), and both in
+the routes page's Trips column.

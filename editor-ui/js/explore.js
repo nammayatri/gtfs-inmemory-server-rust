@@ -1,7 +1,7 @@
 // Browsing: the search box, the home panel, and the stop and route panels.
 import { get, enc, ApiError } from "./api.js";
 import { state, can, usesStages } from "./state.js";
-import { h, clear, debounce, downloadCsv, fmtCoord, fmtMetres, fmtDate, fmtCount, plural, STOP_TYPE_LABEL, STATUS_LABEL, groupStages, diffRows, toast, stopDetailWords, routeStatusTag, idKind, decodePolyline, lineDeviation, deviationText } from "./util.js";
+import { h, clear, debounce, downloadCsv, fmtCoord, fmtMetres, fmtDate, fmtCount, plural, STOP_TYPE_LABEL, STATUS_LABEL, groupStages, diffRows, toast, stopDetailWords, routeStatusTag, servedTrips, notServed, idKind, decodePolyline, lineDeviation, deviationText } from "./util.js";
 import * as map from "./map.js";
 import { createdChange } from "./drafts.js";
 import { editStop, editRouteRows, editRouteDetails, editStation, deleteStop, dissolveStation, editGeofence, deleteGeofence } from "./editors.js";
@@ -518,8 +518,9 @@ export async function showRoute(routeId, { preview, draftId } = {}) {
   }
 
   const served = r.rows.filter((x) => x.stop_type !== "ROUTE CORRECTION");
-  // GIMS serves a route only once the nightly GTFS build gives it trips
-  const notInFeed = created || !(r.provenance && r.provenance.in_shipped_feed === true);
+  // GIMS serves a route only once the published feed gives it trips: asked of
+  // GIMS's loaded data (section 35), not a flag the seed wrote once
+  const notInFeed = notServed(live);
   // what the draft does to the rows, against the live list
   const diff = drafted && live ? diffRows(live.rows, r.rows) : [];
   const rowKind = new Map(diff.filter((d) => d.after && d.kind !== "same").map((d) => [d.toIndex, d.kind]));
@@ -580,7 +581,7 @@ export async function showRoute(routeId, { preview, draftId } = {}) {
           : "None yet. The map joins the stops with straight dashed lines."),
         r.color ? [h("dt", "Colour"), h("dd", h("span", { style: `display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:6px;background:${r.color}` }), field("color"))] : null,
         r.route_tag || (drafted && o.changed.has("route_tag")) ? [h("dt", "Fare tag"), h("dd", field("route_tag") || "none")] : null,
-        live ? [h("dt", "Trips"), h("dd", `${fmtCount(live.trip_count || 0)} live on ${plural((live.patterns || []).length || 1, "stop order")}`)] : null,
+        live ? [h("dt", "Trips"), h("dd", tripsFact(live))] : null,
       ),
       // a new route with all of this one, as the draft has it (section 34)
       can("editor") && !viewed && !o.gone ? h("div.btn-row", h("button.btn.secondary.small#clone-route", { type: "button", on: { click: () => cloneRoute(r) } }, "Clone as a new route")) : null,
@@ -622,6 +623,21 @@ function inactiveNotice(r, live) {
   return h("div.notice", { "data-route-active": "false" },
     h("p", h("strong", "Inactive. "), "GIMS leaves this route out of every list: the route list, route search, the routes at a stop or between two stops, and the published GTFS zip. Asked for by its id, it still answers, with its stops and trips."),
     h("p", "To list it again, choose Edit name, colour and map line and tick Active."));
+}
+
+// The route's trips (docs section 35): first what passengers get - what GIMS
+// serves, which for a feed whose trips come from the nightly GTFS build are the
+// build's - then the editor's own trip tables when they hold another number.
+// Without `served` (an API that cannot ask GIMS) it says what it always did.
+function tripsFact(live) {
+  const tables = live.trip_count || 0;
+  const orders = plural((live.patterns || []).length || 1, "stop order");
+  const n = servedTrips(live);
+  if (n === null) return `${fmtCount(tables)} live on ${orders}`;
+  const passengers = n ? `${fmtCount(n)} served to passengers` : "None served to passengers";
+  if (n === tables) return n ? `${passengers}, on ${orders}` : passengers;
+  return [h("span", { "data-served-trips": String(n) }, passengers),
+    h("div.hint", { "data-table-trips": String(tables) }, `The editor's trip tables hold ${fmtCount(tables)}, on ${orders}.`)];
 }
 
 // An Indian service day as YYYY-MM-DD, `daysAgo` days before today.
