@@ -5,7 +5,7 @@
 // reads back.
 import { get, post, enc, download } from "./api.js";
 import { state, can, usesStages } from "./state.js";
-import { h, clear, toast, modal, debounce, fmtCount, plural, routeStatusTag, ID_RE, ID_RULE } from "./util.js";
+import { h, clear, toast, modal, debounce, fmtCount, plural, routeStatusTag, servedTrips, ID_RE, ID_RULE } from "./util.js";
 import { requireDraft, useDraft } from "./drafts.js";
 import { pager } from "./importer.js";
 import { routesMapHref, ROUTES_MAP_MAX } from "./routes_map.js";
@@ -22,6 +22,10 @@ const LINE_SOURCE = { osrm: "by road", gps: "from GPS", manual: "by hand", impor
 // the ticked routes, for one feed.
 const view = { feedId: null, q: "", status: "all", sort: "route", dir: 1, page: 1, selected: new Set(), items: [] };
 
+// A route's trips as the list shows them: what passengers get (docs section
+// 35), or the editor's trip tables when the API could not ask GIMS.
+const routeTrips = (r) => servedTrips(r) ?? (r.trip_count || 0);
+
 // Sort keys: each a function of a route, compared as text (numbers in it as
 // numbers) or as numbers.
 const COLUMNS = [
@@ -31,7 +35,7 @@ const COLUMNS = [
   { key: "agency_id", label: "Agency", value: (r) => r.agency_id || "" },
   { key: "stop_count", label: "Stops", value: (r) => r.stop_count || 0, number: true },
   { key: "pattern_count", label: "Stop orders", value: (r) => r.pattern_count || 0, number: true },
-  { key: "trip_count", label: "Trips", value: (r) => r.trip_count || 0, number: true },
+  { key: "trip_count", label: "Trips", value: (r) => routeTrips(r), number: true },
   { key: "route_tag", label: "Fare tag", value: (r) => r.route_tag || "" },
   { key: "line", label: "Map line", value: (r) => (r.has_polyline ? r.polyline_source || "?" : "") },
 ];
@@ -149,7 +153,8 @@ function drawResults() {
     h("td", r.agency_id || ""),
     h("td.num", fmtCount(r.stop_count || 0)),
     h("td.num", fmtCount(r.pattern_count || 0)),
-    h("td.num", fmtCount(r.trip_count || 0)),
+    h("td.num", { title: servedTrips(r) === null ? null : `Served to passengers. The editor's trip tables hold ${fmtCount(r.trip_count || 0)}.` },
+      fmtCount(routeTrips(r))),
     h("td", r.route_tag || ""),
     h("td", r.has_polyline ? LINE_SOURCE[r.polyline_source] || r.polyline_source || "saved" : h("span.hint", "none")),
     editor ? h("td", h("button.btn.quiet.small", { type: "button", "data-clone": r.route_id, on: { click: () => cloneRoute(r) } }, "Clone")) : null);

@@ -16,6 +16,7 @@ use super::proposals;
 use super::records;
 use super::route_copy;
 use super::route_issues;
+use super::served;
 use super::service::{self as svc, Page, StopQuery};
 use super::stage_reviews;
 use super::stages;
@@ -24,6 +25,7 @@ use super::validation::valid_lat_lon;
 use super::variants;
 use super::webhooks;
 use super::EditorState;
+use crate::environment::AppState;
 use crate::gtfs::write as gtfs_write;
 use crate::services::osrm;
 use actix_web::cookie::{time::Duration as CookieDuration, Cookie, SameSite};
@@ -1108,30 +1110,27 @@ pub struct RoutesQuery {
     change_set: Option<Uuid>,
 }
 
+/// `GET /feeds/{g}/routes`. Each item carries `served`: what GIMS serves
+/// passengers for it, from its loaded data (section 35).
 pub async fn routes(
     req: HttpRequest,
     st: Data,
+    app: Option<web::Data<AppState>>,
     path: web::Path<String>,
     q: web::Query<RoutesQuery>,
 ) -> EditorResult<HttpResponse> {
     let ctx = auth::require_feed(&req, &st, &path, Role::Viewer).await?;
     let page = Page::parse(q.limit, q.cursor.as_deref())?;
-    match q.change_set {
+    let mut out = match q.change_set {
         Some(id) => {
             also_on_set(&st, &ctx, id, Role::Viewer).await?;
-            ok(route_copy::list_routes_in_draft(
-                &st,
-                &ctx,
-                id,
-                &path,
-                q.q.as_deref(),
-                q.active,
-                &page,
-            )
-            .await?)
+            route_copy::list_routes_in_draft(&st, &ctx, id, &path, q.q.as_deref(), q.active, &page)
+                .await?
         }
-        None => ok(svc::list_routes(&st, &path, q.q.as_deref(), q.active, &page).await?),
-    }
+        None => svc::list_routes(&st, &path, q.q.as_deref(), q.active, &page).await?,
+    };
+    served::add_to_items(app.as_ref().map(|a| a.get_ref()), &path, &mut out).await;
+    ok(out)
 }
 
 /// `?change_set=` on a read or a write about a route: the draft it is about.
@@ -1245,15 +1244,19 @@ pub async fn routes_export_post(
     .await
 }
 
+/// `GET /feeds/{g}/routes/{route_id}`, with `served` (section 35).
 pub async fn route(
     req: HttpRequest,
     st: Data,
+    app: Option<web::Data<AppState>>,
     path: web::Path<(String, String)>,
 ) -> EditorResult<HttpResponse> {
     let (g, id) = path.into_inner();
     auth::require_feed(&req, &st, &g, Role::Viewer).await?;
     let mut conn = st.pool.acquire().await?;
-    ok(svc::route_detail(&mut conn, &g, &id).await?)
+    let mut out = svc::route_detail(&mut conn, &g, &id).await?;
+    out["served"] = served::route(app.as_ref().map(|a| a.get_ref()), &g, &id).await;
+    ok(out)
 }
 
 #[derive(Deserialize)]

@@ -171,6 +171,23 @@ export function routeStatusTag(r, { both = false } = {}) {
   return both ? h("span.chip.route-active", { "data-route-active": "true", title: "Active: listed for passengers" }, "Active") : null;
 }
 
+// The trips passengers get on a route (docs section 35): what GIMS serves, from
+// the route's `served`, never the editor's trip tables - a feed whose trips
+// come from the nightly GTFS build serves the build's. 0 for a route GIMS does
+// not serve or keeps out of its lists; null when the API could not tell.
+export function servedTrips(r) {
+  const s = r && r.served;
+  if (!s) return null;
+  return s.in_feed && s.active !== false ? s.trip_count || 0 : 0;
+}
+
+// Whether passengers cannot get an active route at all: GIMS does not serve it,
+// because the published feed gives it no trips. An inactive route is out by
+// choice and says so itself (routeStatusTag); null `served` claims nothing.
+export function notServed(r) {
+  return !!(r && r.active !== false && r.served && r.served.in_feed === false);
+}
+
 /// Ids the editor or the backfill made up, said plainly wherever one is shown.
 /// Nobody should have to know a prefix to tell a real id from a stand-in: `nm_`
 /// is a stage the backfill could not match to MTC's own fare stage, `stg_` one

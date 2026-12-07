@@ -707,6 +707,14 @@ async fn routes_are_listed_cloned_exported_and_imported_back() {
         (&r2["active"], &r2["pattern_count"], &r2["trip_count"]),
         (&json!(false), &json!(1), &json!(0))
     );
+    // what GIMS serves passengers (section 35): this app has no GIMS data, so
+    // every item, and the route's page, says it cannot tell rather than guess
+    assert!(
+        items.iter().all(|r| r.get("served") == Some(&Value::Null)),
+        "{list}"
+    );
+    let detail = get!(viewer, format!("/feeds/{FEED}/routes/R1"));
+    assert_eq!(detail.get("served"), Some(&Value::Null), "{detail}");
 
     // ======================================================== clone
     let d = open_set!(FEED, "clones");

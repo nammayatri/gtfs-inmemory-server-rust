@@ -1109,6 +1109,21 @@ def route_detail(proj, rid):
         "stop_count": sum(1 for r in rows if r["stop_type"] not in SERVED_EXCLUDE)}
 
 
+# What GIMS serves passengers for a route (docs section 35). The mock has no
+# GIMS, so it stands in for GIMS's loaded data with the seed's record of the
+# routes the feed carried (provenance in_shipped_feed): such a committed route is
+# served with SERVED_TRIPS trips, and answered but kept out of lists while
+# inactive; a route made since, or only in a draft, is not served.
+SERVED_TRIPS = 10
+
+
+def served_of(store, g, rid):
+    rt = store.routes.get((g, rid))
+    if not rt or rt.get("deleted") or not (rt.get("provenance") or {}).get("in_shipped_feed"):
+        return {"in_feed": False, "trip_count": 0, "active": False}
+    return {"in_feed": True, "trip_count": SERVED_TRIPS, "active": rt.get("active", True) is not False}
+
+
 def route_legs(store, g, sid):
     """Every call a live route makes at the stop, with the served stop before and
     after it on that route (null at either end), from the tables as they are now.
@@ -1815,7 +1830,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(rest) == 2 and rest[0] == "routes" and method == "GET":
                 if (g, rest[1]) not in s.routes:
                     raise ApiError(404, "unknown_route", f"Route {rest[1]} does not exist.")
-                return 200, route_detail(Projection(s, g, []), rest[1])
+                return 200, route_detail(Projection(s, g, []), rest[1]) | {"served": served_of(s, g, rest[1])}
             if len(rest) == 3 and rest[0] == "routes" and rest[2] == "gps-trips" and method == "GET":
                 # a day's trips from GPS (docs section 17.8): three along the
                 # route's stops, in the morning of the day asked for
@@ -2167,7 +2182,8 @@ class Handler(BaseHTTPRequestHandler):
                           "route_tag": rt.get("route_tag"), "pattern_count": 1, "trip_count": 0,
                           "stop_count": sum(1 for r in rows_of(rt["route_id"])
                                             if r["stop_type"] not in SERVED_EXCLUDE),
-                          "row_version": rt.get("row_version"), "active": rt.get("active", True) is not False}
+                          "row_version": rt.get("row_version"), "active": rt.get("active", True) is not False,
+                          "served": served_of(s, g, rt["route_id"])}
                          for rt in page["items"]]
         return page
 

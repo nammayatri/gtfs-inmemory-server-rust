@@ -32,6 +32,7 @@ pub mod records;
 pub mod route_copy;
 pub mod route_issues;
 pub mod route_lines;
+pub mod served;
 pub mod service;
 pub mod stage_reviews;
 pub mod stages;

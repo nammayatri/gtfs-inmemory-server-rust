@@ -6,7 +6,7 @@
 // into the draft as one route_trips/replace (or timing_profile/replace).
 import { get, enc } from "./api.js";
 import { state, can, setLeaveGuard } from "./state.js";
-import { h, clear, toast, modal, confirmDialog, plural, fmtCount, errorText } from "./util.js";
+import { h, clear, toast, modal, confirmDialog, plural, fmtCount, errorText, servedTrips } from "./util.js";
 import { addChange, existingChange } from "./drafts.js";
 import { nameHere } from "./trail.js";
 
@@ -62,6 +62,12 @@ export async function showTrips(routeId, { pattern } = {}) {
   }
   services = Array.isArray(services) ? services : services.items || [];
   const run = config.default_run_s ?? 120, dwell = config.default_dwell_s ?? 15;
+  // a feed whose trips come from the nightly GTFS build serves the build's, not
+  // these tables' (docs section 35): the page says so rather than call them live
+  const fromBuild = config.trips_source === "preprocessed";
+  const tablesWord = fromBuild ? "in the editor's trip tables" : "live";
+  const servedNow = servedTrips(route);
+  const buildText = `Passengers do not get these trips: this feed's trips are served from the nightly GTFS build${servedNow === null ? "" : `, which gives this route ${servedNow ? plural(servedNow, "trip") : "none"}`}. A change here reaches passengers only once the feed's trips are served from the tables (Feed settings, Trips from).`;
   const name = route.short_name && route.short_name !== routeId ? `${route.short_name} (${routeId})` : routeId;
   nameHere(`Trips of ${route.short_name || routeId}`);
 
@@ -341,12 +347,13 @@ export async function showTrips(routeId, { pattern } = {}) {
     h("a", { href: `#/route/${r}` }, "Back to the route"),
     h("div.page-head",
       h("div.title-block", h("h1", `Trips of route ${name}`),
-        h("p.hint", `${plural(live.trip_count, "trip")} live${prior ? "; your draft already replaces them, and what you see here is the draft's list" : ""}. Trips run every day their service runs.`))),
+        h("p.hint", `${plural(live.trip_count, "trip")} ${tablesWord}${prior ? "; your draft already replaces them, and what you see here is the draft's list" : ""}. Trips run every day their service runs.`),
+        fromBuild ? h("p.notice", { "data-trips-from": "build" }, buildText) : null)),
     h("nav.tabs", { "aria-label": "Stop orders" }, patterns.map((p) => h("button.tab", {
       type: "button", "aria-pressed": String(p.pattern_key === selected),
       on: { click: () => { selected = p.pattern_key; root.querySelectorAll(".tab").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.pattern === String(selected)))); renderBoard(); renderTiming(); } },
       dataset: { pattern: String(p.pattern_key) },
-    }, `Stop order ${p.pattern_key}${p.name ? ` · ${p.name}` : ""} (${plural(p.stop_count, "stop")}, ${fmtCount(p.trip_count)} live trips)`))),
+    }, `Stop order ${p.pattern_key}${p.name ? ` · ${p.name}` : ""} (${plural(p.stop_count, "stop")}, ${fmtCount(p.trip_count)} ${fromBuild ? "" : "live "}trips)`))),
     status,
     editable ? h("div.sticky-actions.trips-save", { hidden: true }, h("div.btn-row",
       h("button.btn", { type: "button", on: { click: save } }, prior ? "Update the trips in the draft" : "Save the trips to the draft"),

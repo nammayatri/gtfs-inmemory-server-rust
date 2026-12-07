@@ -13,6 +13,7 @@
 //   node dev/ui_smoke.mjs --routes-map       # only several routes on the map (section 29)
 //   node dev/ui_smoke.mjs --map-tiles        # only the base map, OpenStreetMap or Google Maps JS (section 30)
 //   node dev/ui_smoke.mjs --routes-page      # only the routes page: list, clone, export (section 34)
+//   node dev/ui_smoke.mjs --served           # only whether passengers get a route (section 35)
 //
 // Every flow runs through the real UI: sign-in, TOTP enrolment; the map (stop
 // labels, clicking stops while a route or stop is open, the search list above the
@@ -2184,6 +2185,46 @@ async function routesMapFlow() {
 // kept in this browser. Google's map under Leaflet's follows it; its script is
 // loaded only once someone chooses it, and one map serves the page. Google
 // refusing the key: OpenStreetMap and why. The mock's Google is a stub script.
+// docs section 35: whether passengers get a route, read from what GIMS serves
+// and never from the editor's trip tables. The mock stands in for GIMS with the
+// seed's record of the routes the feed carried: such a route is served with 10
+// trips while its trip tables hold none, and one the feed did not carry is not
+// served and says so - on its page and in the routes page's Trips column.
+async function servedFlow() {
+  // ids of four characters or more, so the routes page's filter narrows to a few
+  const items = (await api("feeds/chennai_bus/routes?limit=500")).items.filter((r) => r.route_id.length >= 4 && r.active !== false);
+  const on = items.find((r) => r.served && r.served.in_feed && r.served.active);
+  const off = items.find((r) => r.served && !r.served.in_feed);
+  if (!check(!!(on && off), "a route GIMS serves and one it does not, in the routes list")) return;
+  check(on.served.trip_count > 0 && on.trip_count === 0, `an item carries what GIMS serves (${on.served.trip_count}) beside the editor's tables (${on.trip_count})`);
+
+  await go(`#/route/${encodeURIComponent(on.route_id)}`);
+  await waitFor(`!!document.querySelector("#panel .facts")`, "the served route's page");
+  let page = await text("#panel");
+  check(page.includes(`${on.served.trip_count} served to passengers`), "a served route states the trips passengers get");
+  check(page.includes("The editor's trip tables hold 0"), "and the editor's tables beneath, as they hold another number");
+  check(!page.includes("not in the published GTFS feed"), "a served route is not called missing from the feed");
+  await shot("served-01-served-route");
+
+  await go(`#/route/${encodeURIComponent(off.route_id)}`);
+  await waitFor(`!!document.querySelector("#panel .facts")`, "the unserved route's page");
+  page = await text("#panel");
+  check(page.includes("This route is not in the published GTFS feed yet"), "a route GIMS does not serve says passengers do not see it");
+  check(page.includes("None served to passengers"), "and that none of its trips are served");
+  await shot("served-02-unserved-route");
+
+  await go("#/routes");
+  await waitFor(`document.querySelectorAll(".routes-table tbody tr").length > 0`, "the routes table", 30000);
+  const tripsCell = async (r) => {
+    await type("#routes-q", r.route_id);
+    await sleep(400);
+    return evaluate(`(document.querySelector('.routes-table tbody tr[data-route=${JSON.stringify(r.route_id)}]')?.children[7]?.innerText || "").trim()`);
+  };
+  check(await tripsCell(on) === String(on.served.trip_count), "the Trips column shows what is served to passengers");
+  check(await tripsCell(off) === "0", "and none for a route GIMS does not serve");
+  await type("#routes-q", "");
+}
+
 // The routes page (docs section 34): every route in one table - all of the
 // feed's, paged in the browser past the API's page of 500 - filtered, sorted,
 // ticked and exported; a route cloned into the draft from its row and from its
@@ -2789,6 +2830,30 @@ if (process.argv.includes("--routes-page")) {
     await load(UI);
     await signIn("editor1@nammayatri.in");
     await routesPageFlow();
+    check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? `: ${consoleErrors.slice(0, 5).join(" | ")}` : ""}`);
+  } catch (e) {
+    failures.push(e.message);
+    console.log(`FAIL ${e.message}`);
+  } finally {
+    try { ws?.close(); } catch { /* ignore */ }
+    chrome.kill();
+    await sleep(800);
+    if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill("SIGKILL");
+  }
+  console.log(`\n${failures.length ? `${failures.length} failure(s)` : "all passed"}; screenshots in ${SHOTS}`);
+  process.exit(failures.length ? 1 : 0);
+}
+
+// ---- only whether passengers get a route
+if (process.argv.includes("--served")) {
+  try {
+    await connect();
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await load(UI);
+    await signIn("editor1@nammayatri.in");
+    await servedFlow();
     check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? `: ${consoleErrors.slice(0, 5).join(" | ")}` : ""}`);
   } catch (e) {
     failures.push(e.message);
@@ -4116,6 +4181,8 @@ try {
   await routesMapFlow();
   // ================================================================ the routes page: see routesPageFlow above
   await routesPageFlow();
+  // ================================================================ whether passengers get a route: see servedFlow above
+  await servedFlow();
   // ================================================================ the base map: see mapTilesFlow above (last: it reloads the page)
   await mapTilesFlow();
 
