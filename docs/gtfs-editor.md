@@ -584,7 +584,7 @@ below). Every list is
 | POST | `/feeds/{g}/routes/{route_id}/polyline:gps?change_set=` | `{route_id, encoded_polyline, polyline_source: "gps", saved: false, evidence}` — the path this route's buses drove over the last 7 days, snapped to roads (section 17); not saved, add it as a `route` change |
 | POST | `/feeds/{g}/polyline:road` | body `{points: [{lat, lon}, ...]}`, 2 to 25 points in order → `{encoded_polyline, points, distance_m}` — a road route through exactly those points, for a stretch of a line edited by hand (section 28); nothing read from the feed, nothing saved. Editor role. One OSRM request; a failure is 502 `osrm_failed` naming the point ("point 2 you placed"), no OSRM 503 `osrm_unavailable` |
 | POST | `/feeds/{g}/polyline:snap` | body `{encoded_polyline}` (at most 20,000 points and 300 km) → `{encoded_polyline, quality: "osrm" \| "partial" \| "none", matched_share, kept_as_drawn, error}` — the line fitted to the roads it follows by OSRM's map matching (section 31); what OSRM cannot match, or would move onto another road more than 40 m away, stays as drawn. Nothing read or saved. Editor role; 400 `invalid_polyline`, 503 `osrm_unavailable` |
-| GET | `/feeds/{g}/routes/{route_id}/gps-trips?date=` | `{route_id, route_number, date, stops, trips: [{device, start, end, stops_matched, first_stop_id, last_stop_id, encoded_polyline}], evidence}` — the trips the buses made along the route on one day, from their GPS (section 17.8); viewer |
+| GET | `/feeds/{g}/routes/{route_id}/gps-trips?date=` | `{route_id, route_number, date, stops, trips: [{device, start, end, stops_matched, first_stop_id, last_stop_id, encoded_polyline}], runs: [{device, start, end, trips, stops_passed: [{n, stop_id}], encoded_polyline}], evidence}` — the trips the buses made along the route on one day, from their GPS, and every run of theirs, trip or not (section 17.8); viewer |
 | GET | `/feeds/{g}/stops/{stop_id}/context`, `/feeds/{g}/routes/{route_id}/context` | what is known about a stop or a route for cleanup: detours, coordinate reviews, same-named stops, its audit rows, the open drafts touching it — section 9 |
 | GET | `/feeds/{g}/audit?change_set=&limit=&cursor=` | newest first: `{audit_id, at, actor, actor_email, action, gtfs_id, change_set_id, detail}` |
 
@@ -3536,13 +3536,41 @@ table - from, to, bus, stops matched - and each on the map in its own colour.
 Choosing one draws it thick and on top and fades the rest; **Hide trips** clears
 them, as does leaving the page.
 
+**Where the buses went (2026-12-07).** A day of "N buses ran route id X near
+these stops, but none passed them in order" said nothing about what the buses
+did. The answer now also carries `runs`: every run of every bus read (`bus_runs`
+- the same cleaning, splitting and despiking as step 3, through
+`prepared_runs`), trip or not:
+
+```
+runs: [{device, start, end, trips, stops_passed: [{n, stop_id}], encoded_polyline}]
+```
+
+`stops_passed` is every served stop the run came within `stop_radius_m` of, in
+the order the bus passed them (a stop passed twice is listed twice), `n` its
+place along the route from 1; `trips` how many trips step 3 took from the run,
+0 when it did not pass enough of the stops in order; the line is simplified to
+`RUN_SIMPLIFY_M` (8 m), a few kilobytes a run. **Show where the buses went (N
+runs)** under the trips swaps the map and the table to the runs - from, to,
+bus, what it was (*A trip*, *The other way* when it passed the stops mostly
+last to first, *Too few stops in order*, *Near no stop*) and the stops it
+passed by number, their names on hover and under the table for the run picked
+- each drawn from a hollow dot where it started to a filled one where it ended.
+A day with no trips but some runs opens on the runs. 24S in Bhubaneswar
+(`HOQNiFlM`) was the case: its two buses' runs on 2026-12-07 were runs, not
+trips, and this shows which way they went and which stops they skipped.
+
 Tests: `src/editor/gps_line.rs` (`a_days_trips_are_the_runs_that_passed_the_stops_in_order`:
 the synthetic fleet's nine forward runs of a day, in order, and none of its runs
-back, variant or parallel road; a past day's trips kept; a day no bus ran);
-`tests/editor_gps_line_flow.rs` (yesterday's four trips of `R_FWD` over HTTP, a
-day to come, one past the lookback and not a date refused, the feed's `gps` in
-`/auth/me`); `dev/ui_smoke.mjs --gps-trips` against the mock (the day defaults to
-today and goes no later, three trips listed, one picked out, hidden again).
+back, variant or parallel road; a past day's trips kept; a day no bus ran;
+`every_run_is_shown_with_the_stops_it_passed_in_its_own_order`: the trips are
+the runs' trips, the four runs back passed the stops last to first and gave
+none); `tests/editor_gps_line_flow.rs` (yesterday's four trips of `R_FWD` over
+HTTP, a day to come, one past the lookback and not a date refused, the feed's
+`gps` in `/auth/me`); `dev/ui_smoke.mjs --gps-trips` against the mock (the day
+defaults to today and goes no later, three trips listed, one picked out; the
+four runs, three of them trips and one the other way, a run picked out with its
+stops by name; back to the trips, hidden again).
 
 ### 17.10 A map line from GPS in the background (2026-10-05) - `0025_gps_line_jobs.sql`
 

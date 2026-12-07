@@ -1837,8 +1837,18 @@ class Handler(BaseHTTPRequestHandler):
                                   "first_stop_id": served[0]["stop_id"] if served else None,
                                   "last_stop_id": served[-1]["stop_id"] if served else None,
                                   "encoded_polyline": polyline_encode(pts)})
+                # every run, trips or not: the three trips, and mock-bus-1
+                # driving the route back, last stop to first - no trip
+                forward = [{"n": i + 1, "stop_id": r["stop_id"]} for i, r in enumerate(served)]
+                runs = [{"device": t["device"], "start": t["start"], "end": t["end"], "trips": 1,
+                         "stops_passed": forward, "encoded_polyline": t["encoded_polyline"]} for t in trips]
+                back_t0 = int((start + timedelta(hours=10, minutes=30)).timestamp())
+                runs.append({"device": "mock-bus-1", "start": back_t0, "end": back_t0 + 60 * max(len(served), 2),
+                             "trips": 0, "stops_passed": forward[::-1],
+                             "encoded_polyline": polyline_encode([(r["lat"], r["lon"]) for r in served][::-1])})
                 return 200, {"route_id": rest[1], "route_number": d.get("short_name"), "date": day,
                              "stops": len(served), "trips": trips if len(served) >= 2 else [],
+                             "runs": runs if len(served) >= 2 else [],
                              "evidence": {"buses": 3, "buses_read": 3, "runs_seen": 5, "runs_used": 3,
                                           "stopped": "complete", "cached": False}}
             if len(rest) == 2 and rest[0] == "gps-jobs" and method == "GET":

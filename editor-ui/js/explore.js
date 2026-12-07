@@ -628,9 +628,27 @@ function inactiveNotice(r, live) {
 const serviceDay = (daysAgo = 0) => new Date(Date.now() - daysAgo * 86400000).toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
 const clock = (t) => new Date(t * 1000).toLocaleTimeString("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit" });
 
+// What a bus run was, from the stops it passed in its own order: a trip, the
+// route driven the other way, or too few of its stops in order.
+export function runVerdict(run) {
+  if (run.trips) return { cls: "run-trip", text: run.trips > 1 ? `${run.trips} trips` : "A trip" };
+  const n = (run.stops_passed || []).map((s) => s.n);
+  if (n.length < 2) return { cls: "run-off", text: n.length ? "Near one stop" : "Near no stop" };
+  let up = 0, down = 0;
+  for (let k = 1; k < n.length; k++) {
+    if (n[k] > n[k - 1]) up++;
+    else if (n[k] < n[k - 1]) down++;
+  }
+  if (down > up) return { cls: "run-other-way", text: "The other way" };
+  return { cls: "run-off", text: "Too few stops in order" };
+}
+
 // The trips the buses made along this route on a chosen day, from their GPS
 // (docs section 17.8): every run that passed its live stops in order, drawn on
-// the map each in its own colour and listed with its times. Reading only.
+// the map each in its own colour and listed with its times. "Show where the
+// buses went" draws every run instead, trips or not, with the stops each
+// passed in the order it passed them - why a bus's run was not a trip.
+// Reading only.
 function gpsTripsSection(route) {
   const gps = (state.feeds.find((f) => f.gtfs_id === state.feedId) || {}).gps;
   if (!gps) return null;
@@ -638,27 +656,71 @@ function gpsTripsSection(route) {
   const out = h("div", { "aria-live": "polite" });
   const names = new Map(route.rows.filter((r) => r.stop_id).map((r) => [r.stop_id, r.stop_name || r.stop_id]));
   let trips = [];
+  let runs = [];
+  let showingRuns = false;
   let selected = null;
   let answer = null;
   let asking = false;
+  const drawn = () => (showingRuns ? runs : trips);
+  const draw = (fit = false) => map.showGpsTrips(drawn(), { selected, fit, ends: showingRuns });
   const pick = (i) => {
     selected = selected === i ? null : i;
-    map.showGpsTrips(trips, { selected });
+    draw();
+    render();
+  };
+  const toggleRuns = () => {
+    showingRuns = !showingRuns;
+    selected = null;
+    draw(drawn().length > 0);
     render();
   };
   const hide = () => {
-    trips = []; selected = null; answer = null;
+    trips = []; runs = []; showingRuns = false; selected = null; answer = null;
     map.clearRoute("gpsTrips");
     clear(out);
   };
+  const runsButton = () => (runs.length
+    ? h("button.btn.secondary.small", { type: "button", id: "gps-runs-toggle", on: { click: toggleRuns } },
+      showingRuns ? "Show only the trips" : `Show where the buses went (${plural(runs.length, "run")})`)
+    : null);
+  const hideButton = () => h("button.btn.quiet.small", { type: "button", on: { click: hide } }, "Hide trips");
+  const passedNames = (r) => (r.stops_passed || []).map((s) => `${s.n} ${names.get(s.stop_id) || s.stop_id}`).join(" → ");
+  const passedNumbers = (r) => (r.stops_passed || []).map((s) => s.n).join(" → ");
+  const picked = () => (selected != null && runs[selected]
+    ? h("p.hint", { "data-run-stops": String(selected) }, h("strong", `${clock(runs[selected].start)}–${clock(runs[selected].end)}, ${runs[selected].device}: `),
+      passedNames(runs[selected]) || "near none of this route's stops")
+    : null);
+  const renderRuns = (partial) => clear(out,
+    h("p", { "data-gps-runs": String(runs.length) }, h("strong", `${plural(runs.length, "run")} on ${answer.date}`),
+      ` by ${plural(new Set(runs.map((r) => r.device)).size, "bus", "buses")} on route id ${answer.route_id}, trips or not. `,
+      "Each is drawn from a hollow dot where it started to a filled one where it ended; the stops are the ones it came within 60 m of, in the order it passed them, numbered along this route."),
+    partial,
+    h("div.table-wrap", h("table.gps-trips-table.gps-runs-table",
+      h("thead", h("tr", h("th", ""), h("th", "From"), h("th", "To"), h("th", "Bus"), h("th", "What it was"), h("th", "Stops passed, in order"))),
+      h("tbody", runs.map((r, i) => {
+        const v = runVerdict(r);
+        return h("tr", {
+          class: selected === i ? "selected" : "", tabindex: "0", dataset: { run: String(i) },
+          title: passedNames(r), on: { click: () => pick(i), keydown: (ev2) => { if (ev2.key === "Enter") pick(i); } },
+        },
+          h("td", h("span.trip-swatch", { style: `background:${map.TRIP_COLORS[i % map.TRIP_COLORS.length]}` })),
+          h("td", clock(r.start)), h("td", clock(r.end)),
+          h("td", h("code", r.device)),
+          h("td", h(`span.chip.${v.cls}`, v.text)),
+          h("td.passed", passedNumbers(r) || "none"));
+      })))),
+    picked(),
+    h("div.btn-row", runsButton(), hideButton()));
   const render = () => {
     const ev = answer.evidence || {};
     const partial = ev.stopped === "budget"
       ? h("p.notice.warning", "Reading stopped to answer in time, so some buses may be missing. Show the trips again to read the rest.") : null;
+    if (showingRuns) return renderRuns(partial);
     if (!trips.length) {
       return clear(out, h("p.empty", { "data-gps-trips": "0" }, ev.buses
         ? `${plural(ev.buses, "bus", "buses")} ran route id ${answer.route_id} near these stops on ${answer.date}, but none passed them in order.`
-        : `No bus on route id ${answer.route_id} was seen near these stops on ${answer.date}.`), partial);
+        : `No bus on route id ${answer.route_id} was seen near these stops on ${answer.date}.`), partial,
+        runs.length ? h("div.btn-row", runsButton()) : null);
     }
     clear(out,
       h("p", { "data-gps-trips": String(trips.length) }, h("strong", `${plural(trips.length, "trip")} on ${answer.date}`),
@@ -675,7 +737,7 @@ function gpsTripsSection(route) {
           h("td", clock(t.start)), h("td", clock(t.end)),
           h("td", h("code", t.device)),
           h("td.num", `${t.stops_matched}/${answer.stops}`)))))),
-      h("div.btn-row", h("button.btn.quiet.small", { type: "button", on: { click: hide } }, "Hide trips")));
+      h("div.btn-row", runsButton(), hideButton()));
   };
   const show = async () => {
     if (asking) return;
@@ -685,11 +747,14 @@ function gpsTripsSection(route) {
     try {
       answer = await get(`feeds/${enc(state.feedId)}/routes/${enc(route.route_id)}/gps-trips?date=${enc(date.value)}`);
       trips = answer.trips || [];
+      runs = answer.runs || [];
+      // nothing to show as trips: show where the buses went at once
+      showingRuns = !trips.length && runs.length > 0;
       selected = null;
-      map.showGpsTrips(trips, { fit: trips.length > 0 });
+      draw(drawn().length > 0);
       render();
     } catch (e) {
-      trips = [];
+      trips = []; runs = []; showingRuns = false;
       map.clearRoute("gpsTrips");
       clear(out, h("p.notice.error", e.message));
     } finally {
@@ -700,7 +765,7 @@ function gpsTripsSection(route) {
   const button = h("button.btn.secondary.small", { type: "button", id: "gps-trips-show", on: { click: show } }, "Show trips");
   return h("section.section.gps-trips",
     h("h2", "Trips from GPS"),
-    h("p.hint", `Where the buses on trips assigned to route id ${route.route_id} drove on a day: each run that passed this route's stops in order. The last ${gps.trips_days} days can be read.`),
+    h("p.hint", `Where the buses on trips assigned to route id ${route.route_id} drove on a day: each run that passed this route's stops in order, or with Show where the buses went, every run, trips or not. The last ${gps.trips_days} days can be read.`),
     h("div.field-row",
       h("label.field", { for: "gps-trips-date" }, h("span", "Day"), date),
       h("div.btn-row", button)),

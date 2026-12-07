@@ -887,7 +887,9 @@ export function fitRoutes(list) {
 // colour; the chosen one (an index into `trips`) thicker and on top, the rest
 // faded. Cleared with clearRoute("gpsTrips").
 export const TRIP_COLORS = ["#1f5fbf", "#b42318", "#0b6660", "#a15c00", "#6b3fa0", "#c2410c", "#0e7490", "#be185d", "#4d7c0f", "#374151"];
-export function showGpsTrips(trips, { selected = null, fit = false } = {}) {
+// `ends`: mark where each line starts (a hollow dot) and ends (a filled one),
+// for a bus's runs, where which way it drove is the point.
+export function showGpsTrips(trips, { selected = null, fit = false, ends = false } = {}) {
   const group = layers.gpsTrips;
   group.clearLayers();
   const all = [];
@@ -897,10 +899,15 @@ export function showGpsTrips(trips, { selected = null, fit = false } = {}) {
     try { pts = decodePolyline(trips[i].encoded_polyline); } catch { pts = null; }
     if (!pts || pts.length < 2) continue;
     const on = selected === i;
+    const color = TRIP_COLORS[i % TRIP_COLORS.length];
+    const opacity = selected == null || on ? 0.85 : 0.2;
     L.polyline(pts, {
-      renderer: lines, color: TRIP_COLORS[i % TRIP_COLORS.length], weight: on ? 6 : 3,
-      opacity: selected == null || on ? 0.85 : 0.2, interactive: false, gpsTrip: i,
+      renderer: lines, color, weight: on ? 6 : 3, opacity, interactive: false, gpsTrip: i,
     }).addTo(group);
+    if (ends) {
+      L.circleMarker(pts[0], { renderer: lines, radius: on ? 7 : 5, color, weight: 3, opacity, fillColor: "#ffffff", fillOpacity: opacity, interactive: false, gpsTripEnd: "start" }).addTo(group);
+      L.circleMarker(pts[pts.length - 1], { renderer: lines, radius: on ? 7 : 5, color, weight: 2, opacity, fillColor: color, fillOpacity: opacity, interactive: false, gpsTripEnd: "end" }).addTo(group);
+    }
     all.push(...pts);
   }
   if (fit && all.length) map.fitBounds(L.latLngBounds(all).pad(0.08), { maxZoom: 16 });

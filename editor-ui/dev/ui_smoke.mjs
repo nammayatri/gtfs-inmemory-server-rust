@@ -2376,6 +2376,21 @@ async function gpsTripsFlow() {
   await evaluate(`document.querySelector('.gps-trips-table tbody tr[data-trip="1"]').click()`);
   await waitFor(`document.querySelector('.gps-trips-table tbody tr[data-trip="1"]').classList.contains("selected")`, "a trip picked out");
   await shot("gt-01-gps-trips");
+
+  // every run, trips or not: the three trips and a bus that drove it back
+  await click("Show where the buses went (4 runs)");
+  await waitFor(`document.querySelectorAll(".gps-runs-table tbody tr").length === 4`, "every run listed, trips or not");
+  check((await text(".gps-trips")).includes(`4 runs on ${day} by 3 buses`), "says how many runs, and by how many buses");
+  check(await evaluate(`[...document.querySelectorAll(".gps-runs-table .chip")].filter((c) => c.textContent === "A trip").length === 3`),
+    "the three trips are runs marked as trips");
+  check((await text('.gps-runs-table tbody tr[data-run="3"]')).includes("The other way"), "the run that drove back is marked the other way");
+  check(/^\d+( → \d+)+$/.test(await text('.gps-runs-table tbody tr[data-run="3"] td.passed')), "and lists the stops it passed, in its order");
+  await evaluate(`document.querySelector('.gps-runs-table tbody tr[data-run="3"]').click()`);
+  await waitFor(`document.querySelector('.gps-runs-table tbody tr[data-run="3"]').classList.contains("selected")`, "a run picked out");
+  check(/mock-bus-1: \d+ .+ → \d+ .+/.test(await text('[data-run-stops="3"]')), "the picked run's stops by name, in its order");
+  await shot("gt-02-gps-runs");
+  await click("Show only the trips");
+  await waitFor(`!document.querySelector(".gps-runs-table") && document.querySelectorAll(".gps-trips-table tbody tr").length === 3`, "back to the trips");
   await click("Hide trips");
   await waitFor(`!document.querySelector(".gps-trips-table")`, "the trips hidden");
 }
