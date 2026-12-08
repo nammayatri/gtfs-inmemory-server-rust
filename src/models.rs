@@ -835,6 +835,12 @@ pub struct GTFSStop {
     /// absent, so a stop without one serialises exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The editor's surveyed boundary for this stop (`gtfs_geofence`) as the
+    /// GeoJSON a mapping's `geoJson` carries: a `Point` with `radius_m`, or a
+    /// `Polygon`. Only a DB-backed feed has one; served through the mapping,
+    /// not on the stop.
+    #[serde(default, skip_serializing)]
+    pub geofence: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

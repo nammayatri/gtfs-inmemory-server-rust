@@ -1643,6 +1643,7 @@ impl GTFSService {
                 location_type: stop.location_type.clone(),
                 platform_code: stop.platform_code.clone(),
                 description: stop.description.clone(),
+                geofence: stop.geofence.clone(),
             };
             if stop.cluster.is_some() {
                 let cluster_stop_res = GTFSStop {
@@ -1660,6 +1661,7 @@ impl GTFSService {
                     location_type: stop.location_type.clone(),
                     platform_code: stop.platform_code.clone(),
                     description: stop.description.clone(),
+                    geofence: stop.geofence.clone(),
                 };
                 stop_data
                     .stops
@@ -1929,7 +1931,18 @@ impl GTFSService {
                         .map(|gtfs_stop| gtfs_stop.location_type.clone())
                         .unwrap_or_else(default_location_type),
                     vehicle_type: vehicle_type.clone(),
-                    geo_json: stop_geojson.as_ref().map(|s| s.geo_json.clone()),
+                    // the stop_geojson table's fence where it has one, else
+                    // the editor's gtfs_geofence (gps-processor locks a cab to
+                    // a route from this)
+                    geo_json: stop_geojson
+                        .as_ref()
+                        .map(|s| s.geo_json.clone())
+                        .or_else(|| {
+                            stops_by_gtfs
+                                .get(gtfs_id)
+                                .and_then(|stops_data| stops_data.stops.get(&stop.code))
+                                .and_then(|gtfs_stop| gtfs_stop.geofence.clone())
+                        }),
                     gates: stop_geojson.as_ref().and_then(|s| s.gates.clone()),
                     hindi_name: stop_regional_names_by_gtfs
                         .get(gtfs_id)
@@ -2143,7 +2156,7 @@ impl GTFSService {
                             lon: stop.lon,
                         },
                         vehicle_type: Arc::from("BUS"),
-                        geo_json: None,
+                        geo_json: stop.geofence.clone(),
                         gates: None,
                         hindi_name: regional
                             .map(|r| Arc::from(r.hindi_name.as_str()))
@@ -4869,6 +4882,7 @@ mod tests {
             info_json: None,
             cluster_id: None,
             description: None,
+            geofence: None,
         }
     }
 
