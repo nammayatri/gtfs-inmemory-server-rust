@@ -2076,7 +2076,9 @@ pub fn merge_stop_and_mapping(
             lon: stop.lon,
         },
         estimated_travel_time_from_previous_stop: None,
-        geo_json: mapping_ref.and_then(|m| m.geo_json.clone()),
+        geo_json: mapping_ref
+            .and_then(|m| m.geo_json.clone())
+            .or_else(|| stop.geofence.clone()),
         gates: mapping_ref.and_then(|m| m.gates.clone()),
         provider_code: Arc::from("GTFS"),
         route_code: Arc::from("UNKNOWN"),

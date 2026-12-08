@@ -991,6 +991,10 @@ impl GtfsDbSource {
         .await
         .map_err(db_err)?;
 
+        // stop_id -> its surveyed geofence (0034, 0035; docs/gtfs-editor.md
+        // section 24), handed out on the stop and every mapping of it.
+        let geofences = self.geofences(gtfs_id).await?;
+
         // Merged-away stops, for the alias map. A second, cheap query rather
         // than widening the one above: the stop query above must keep returning
         // live rows only (everything downstream of it builds the served feed),
@@ -1141,6 +1145,7 @@ impl GtfsDbSource {
                 location_type: s.location_type.to_string(),
                 platform_code: s.platform_code.clone(),
                 description: s.description.clone().filter(|d| !d.trim().is_empty()),
+                geofence: geofences.get(&s.stop_id).cloned(),
             });
         }
 
@@ -1687,6 +1692,78 @@ impl GtfsDbSource {
         out.trips = Some(Arc::new(index));
         Ok(dropped)
     }
+
+    /// A feed's geofences by `stop_id`, as [`geofence_geojson`]. `shape` and the polygon read through `to_jsonb`, so a
+    /// database without 0035 serves every geofence as the circle it then has to
+    /// be; one without the table at all (no 0034) has none, rather than failing
+    /// the feed's load.
+    async fn geofences(&self, gtfs_id: &str) -> AppResult<HashMap<String, serde_json::Value>> {
+        let exists: bool = sqlx::query_scalar("SELECT to_regclass('gtfs_geofence') IS NOT NULL")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(db_err)?;
+        if !exists {
+            return Ok(HashMap::new());
+        }
+        let rows = sqlx::query(
+            "SELECT stop_id, lat, lon, radius_m,
+                    COALESCE(j ->> 'shape', 'circle') AS shape,
+                    j -> 'polygon_lat' AS polygon_lat, j -> 'polygon_lon' AS polygon_lon
+             FROM (SELECT g.*, to_jsonb(g) AS j FROM gtfs_geofence g WHERE gtfs_id = $1) g",
+        )
+        .bind(gtfs_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(db_err)?;
+        let mut out = HashMap::with_capacity(rows.len());
+        for r in &rows {
+            let coords = |col: &str| -> AppResult<Option<Vec<f64>>> {
+                Ok(r.try_get::<Option<serde_json::Value>, _>(col)
+                    .map_err(db_err)?
+                    .and_then(|v| serde_json::from_value(v).ok()))
+            };
+            let fence = geofence_geojson(
+                &r.try_get::<String, _>("shape").map_err(db_err)?,
+                r.try_get("lat").map_err(db_err)?,
+                r.try_get("lon").map_err(db_err)?,
+                r.try_get("radius_m").map_err(db_err)?,
+                coords("polygon_lat")?.zip(coords("polygon_lon")?),
+            );
+            let Some(fence) = fence else { continue };
+            out.insert(r.try_get("stop_id").map_err(db_err)?, fence);
+        }
+        Ok(out)
+    }
+}
+
+/// A `gtfs_geofence` row as the GeoJSON gps-processor reads off a mapping's
+/// `geoJson` (its `StopFence::from_geojson`): a circle as a `Point` with
+/// `radius_m`, a polygon as a `Polygon` whose ring is closed. GeoJSON
+/// positions are `[lon, lat]`. `None` for a row the shape check (0035) would
+/// not have let in.
+pub fn geofence_geojson(
+    shape: &str,
+    lat: f64,
+    lon: f64,
+    radius_m: Option<i32>,
+    polygon: Option<(Vec<f64>, Vec<f64>)>,
+) -> Option<serde_json::Value> {
+    if shape == "polygon" {
+        let (la, lo) = polygon?;
+        let mut ring: Vec<[f64; 2]> = la.into_iter().zip(lo).map(|(la, lo)| [lo, la]).collect();
+        if ring.len() < 3 {
+            return None;
+        }
+        if ring.first() != ring.last() {
+            ring.push(ring[0]);
+        }
+        return Some(serde_json::json!({"type": "Polygon", "coordinates": [ring]}));
+    }
+    Some(serde_json::json!({
+        "type": "Point",
+        "coordinates": [lon, lat],
+        "radius_m": radius_m?,
+    }))
 }
 
 fn db_err(e: sqlx::Error) -> AppError {
@@ -1695,6 +1772,35 @@ fn db_err(e: sqlx::Error) -> AppError {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn geofence_geojson_is_what_gps_processor_reads() {
+        assert_eq!(
+            geofence_geojson("circle", 25.57, 91.88, Some(60), None),
+            Some(
+                serde_json::json!({"type": "Point", "coordinates": [91.88, 25.57], "radius_m": 60})
+            )
+        );
+        // [lon, lat], ring closed
+        assert_eq!(
+            geofence_geojson(
+                "polygon",
+                25.0,
+                91.0,
+                None,
+                Some((vec![25.0, 25.1, 25.1], vec![91.0, 91.0, 91.1]))
+            ),
+            Some(serde_json::json!({"type": "Polygon", "coordinates": [[
+                [91.0, 25.0], [91.0, 25.1], [91.1, 25.1], [91.0, 25.0]
+            ]]}))
+        );
+        assert_eq!(geofence_geojson("circle", 25.0, 91.0, None, None), None);
+        assert_eq!(
+            geofence_geojson("polygon", 25.0, 91.0, None, Some((vec![25.0], vec![91.0]))),
+            None
+        );
+    }
+
     use super::*;
 
     // ---------------------------------------------------------------- the schedule
