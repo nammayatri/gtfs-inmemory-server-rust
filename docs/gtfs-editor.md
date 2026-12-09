@@ -3105,9 +3105,21 @@ release never records one, so on master `nothing_to_release` does not apply and
 only a request not yet delivered counts as in progress.
 
 The webhook starts nandi's own pipeline (`ny-internal/nandi/main`) with
-`releaseFromEditor` on:
+`releaseFromEditor` on, through that pipeline's Generic Webhook Trigger (nandi's
+`docs/RELEASE.md`):
 
-    POST https://<jenkins>/job/ny-internal/job/nandi/job/main/buildWithParameters?token=${env:JENKINS_TOKEN}&releaseFromEditor=true&buildNormalNandi=true&nandiTarget=${event:target}
+    POST https://<jenkins>/generic-webhook-trigger/invoke
+    header  token: ${env:NANDI_WEBHOOK_TOKEN}
+    body    {"cause": "GTFS editor ${event:gtfs_id} v${event:feed_version}",
+             "releaseFromEditor": true, "nandiTarget": "${event:target}",
+             "sccCreateRelease": true}
+
+The trigger reads the parameters from the JSON body only. It ignores a query
+string, so `invoke?releaseFromEditor=true` starts a build with
+`releaseFromEditor` off (nandi/main #708). Leave `deployNormalNandiToProd` and
+`deployNormalNandiToMaster` out of the body: the job refuses them with
+`releaseFromEditor`. Leave `sccCreateRelease` out until Jenkins has
+`scc-sync-api-key`.
 
 Its first stage runs `release_from_db.sh` with `MARK_RELEASED=false`, then commits
 and pushes the zip and fails unless `origin/main` holds it, so every image is
@@ -3119,8 +3131,8 @@ report `COMPLETED`; only then does it run `export_mapping_from_db.py
 rollout that failed, or one nobody approved. Jenkins needs the secret-file
 credential `nandi-chennai-bus-env` (the generator's `.env`), the secret-text
 credential `scc-sync-api-key` (SCC's `SYNC_CLUSTER_API_KEY`) and push access for
-the ny-jenkins key; run the job once by hand after the parameters are added, so
-`buildWithParameters` knows them.
+the ny-jenkins key. A pipeline registers its trigger when it runs, so until main
+has built a Jenkinsfile with the trigger the webhook answers that no job matched.
 
 ## 17. A map line from GPS (2026-09-21)
 
