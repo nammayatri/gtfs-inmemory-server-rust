@@ -2600,10 +2600,11 @@ async fn stop_create(
     let created = sqlx::query(
         "INSERT INTO gtfs_stop (gtfs_id, stop_id, stop_code, name, lat, lon, platform_code, cluster_id, \
                                 info_json, regional_name, hindi_name, position_source, updated_by, \
-                                description) \
+                                description, provenance) \
          VALUES ($1, $2, coalesce($3, $2), $4, $5, $6, $7, $8, \
                  CASE WHEN $8::text IS NULL THEN NULL ELSE jsonb_build_object('clusterId', $8::text) END, \
-                 $9, $10, 'REVIEW', $11, $12) \
+                 $9, $10, 'REVIEW', $11, $12, \
+                 CASE WHEN $13::text IS NULL THEN NULL ELSE jsonb_build_object('cloned_from', $13::text) END) \
          ON CONFLICT DO NOTHING RETURNING stop_id",
     )
     .bind(g)
@@ -2618,6 +2619,8 @@ async fn stop_create(
     .bind(s("hindi_name"))
     .bind(actor)
     .bind(text_field(m, "description").1)
+    // a duplicate says what it was made from (section 36)
+    .bind(s("cloned_from").map(str::trim))
     .fetch_optional(&mut *conn)
     .await?;
     if created.is_none() {
@@ -3139,6 +3142,23 @@ async fn stop_merge(
             format!(
                 "{from} is named {:?} and {into} {:?}; the kept stop is named {kept:?}",
                 f.name, i.name
+            ),
+        ));
+    }
+    // a prm_ (premium) stop was refused outright until 2026-12-09; it merges
+    // now, and the reviewer is told one of the hand-curated stops is in it
+    let premium: Vec<&str> = [from, into]
+        .into_iter()
+        .filter(|id| id.starts_with("prm_"))
+        .collect();
+    if !premium.is_empty() {
+        warnings.push(Finding::warning(
+            "merge_prm_stop",
+            format!("{from}|{into}"),
+            format!(
+                "{} {} a premium (prm_) stop, curated by hand; check the merge is meant",
+                premium.join(" and "),
+                if premium.len() == 1 { "is" } else { "are" }
             ),
         ));
     }

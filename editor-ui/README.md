@@ -25,7 +25,7 @@ js/explore.js       search (paged), stop panel with its CSV download, route pane
 js/editors.js       stop, route stop list, route details and map line (suggested, or edited on the map), station editors
 js/drafts.js        the draft being edited, the draft chooser, addChange(), what the draft creates
 js/picker.js        choosing a stop: nearby suggestions, search by name or id, or a click on the map
-js/create.js        New stop (placed on the map), New route (then its stop list), a stop new in a draft
+js/create.js        New stop (placed on the map), a stop duplicated from another, New route (then its stop list), a stop new in a draft
 js/stations.js      stations to review: suggested stations, edit, approve into a draft, reject, reopen
 js/merge.js         merging duplicate stops: choose, compare, which id stays, what switches
 js/importer.js      bulk import from CSV: templates, reading the file, dry-run check, add to draft
@@ -51,7 +51,9 @@ dev/                development only - never served by GIMS
   the panel shows; leaving unsaved edits asks first.
 - **Stop** (`#/stop/{id}`) - position, routes using it, station and cluster,
   stops within 60 m. Edit (drag the pin or type coordinates, rename), club into
-  a station, delete when unused. A station shows its stops; edit or dissolve it.
+  a station, delete when unused. Duplicate it (`#/new/stop?from={id}`): a new
+  stop that starts with its name, label, description and position, to drag to
+  the other kerb (docs section 36). A station shows its stops; edit or dissolve it.
 - **Routes on the map** (`#/routes-map?ids=`) - several routes' map lines at
   once, each in its own colour with its number where it starts: added by
   number or name, from a stop's routes or a route page; picked out by pointing

@@ -1209,6 +1209,8 @@ pub fn check_payload(
                 "regional_name",
                 "hindi_name",
                 "position_review_id",
+                // the stop this one was duplicated from, kept in its provenance (section 36)
+                "cloned_from",
             ];
             allowed.extend(super::records::STOP_GTFS_FIELDS);
             allow_only(m, &allowed, what)?;
@@ -1235,6 +1237,26 @@ pub fn check_payload(
             stop_texts(m, id, what)?;
             for k in ["stop_code", "cluster_id", "regional_name", "hindi_name"] {
                 opt_string(m, k, what)?;
+            }
+            match m.get("cloned_from") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(from)) => {
+                    check_entity_id("cloned_from", from.trim())?;
+                    if from.trim() == id {
+                        return Err(Finding::error(
+                            "invalid_payload",
+                            "cloned_from",
+                            format!("{what}: a stop is not a copy of itself"),
+                        ));
+                    }
+                }
+                Some(_) => {
+                    return Err(Finding::error(
+                        "invalid_payload",
+                        "cloned_from",
+                        format!("{what}: cloned_from is a stop id"),
+                    ))
+                }
             }
             Ok(())
         }
@@ -1609,13 +1631,8 @@ pub fn check_payload(
                     format!("{what}: a stop cannot be merged into itself"),
                 ));
             }
-            if entity_key.starts_with("prm_") || into.starts_with("prm_") {
-                return Err(Finding::error(
-                    "merge_prm_stop",
-                    format!("{entity_key}->{into}"),
-                    format!("{what}: prm_ stops are never merged"),
-                ));
-            }
+            // a prm_ (premium) stop merges like any other since 2026-12-09:
+            // the merge says so as a warning (service::stop_merge), section 36
             match m.get("into_row_version") {
                 None | Some(Value::Null) => {}
                 Some(v)
@@ -3044,6 +3061,17 @@ mod tests {
             create(json!({"description": long})).unwrap_err().code,
             "description_too_long"
         );
+        // a duplicate names the stop it was made from (section 36)
+        assert!(create(json!({"cloned_from": "S1"})).is_ok());
+        assert!(create(json!({"cloned_from": null})).is_ok());
+        for (bad, code) in [
+            (json!({"cloned_from": "N1"}), "invalid_payload"),
+            (json!({"cloned_from": 7}), "invalid_payload"),
+            (json!({"cloned_from": "not an id"}), "invalid_id"),
+            (json!({"cloned_from": ""}), "invalid_id"),
+        ] {
+            assert_eq!(create(bad.clone()).unwrap_err().code, code, "{bad}");
+        }
         // a station has a description, never a platform label of its own
         let station = |op: &str, after: Value| check_payload("station", op, "ST", &after);
         assert!(station("update", json!({"description": "Both sides of the road"})).is_ok());
@@ -3159,18 +3187,9 @@ mod tests {
             merge("A", json!({"into_stop_id": "A"})).unwrap_err().code,
             "merge_same_stop"
         );
-        assert_eq!(
-            merge("prm_A", json!({"into_stop_id": "B"}))
-                .unwrap_err()
-                .code,
-            "merge_prm_stop"
-        );
-        assert_eq!(
-            merge("A", json!({"into_stop_id": "prm_B"}))
-                .unwrap_err()
-                .code,
-            "merge_prm_stop"
-        );
+        // prm_ stops merge too (section 36); the merge warns, the shape is fine
+        assert!(merge("prm_A", json!({"into_stop_id": "B"})).is_ok());
+        assert!(merge("A", json!({"into_stop_id": "prm_B"})).is_ok());
         for bad in [
             json!({}),
             json!({"into_stop_id": "B", "keep_name": "both"}),
@@ -3200,7 +3219,7 @@ mod tests {
             "merge_same_station"
         );
         // a station merge is its own change type: the stop merge's field names
-        // and its prm_ rule are not borrowed
+        // are not borrowed
         assert!(merge("STN_A", json!({"into_stop_id": "STN_B"})).is_err());
         assert!(merge("prm_A", json!({"into_station_id": "STN_B"})).is_ok());
         for bad in [

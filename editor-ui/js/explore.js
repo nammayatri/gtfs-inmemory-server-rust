@@ -343,6 +343,8 @@ export async function showStop(stopId) {
          h("button.btn.danger", { type: "button", on: { click: () => dissolveStation(live) } }, "Dissolve station")]
       : [h("button.btn", { type: "button", on: { click: () => editStop(live) } }, "Edit stop"),
          h("a.btn.secondary", { href: `#/merge/${enc(live.stop_id)}` }, "Merge with a duplicate…"),
+         // a new stop made from this one: the other kerb, say (docs section 36)
+         o.gone ? null : h("a.btn.secondary#duplicate-stop", { href: `#/new/stop?from=${enc(live.stop_id)}`, title: "Make a new stop with this stop's name, label, description and position, then place it" }, "Duplicate stop…"),
          live.parent_station ? null : h("button.btn.secondary", { type: "button", on: { click: () => editStation(null, [live]) } }, "Club into a station"),
          h("button.btn.secondary", { type: "button", on: { click: () => editGeofence(live, geofence) } }, geofence ? "Edit geofence" : "Add geofence"),
          geofence ? h("button.btn.danger", { type: "button", on: { click: () => deleteGeofence(live, geofence) } }, "Delete geofence") : null,

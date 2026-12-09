@@ -503,7 +503,7 @@ async fn replay_false_and_bulk_stop_merges() {
         json!({"from_stop_id": "OLD4", "into_stop_id": "OLD1", "name": "X", "lat": 13.0, "lon": 80.2}),
         // 7: into itself
         json!({"from_stop_id": "KEEP1", "into_stop_id": "KEEP1"}),
-        // 8: prm_ stops are never merged
+        // 8: a prm_ stop merges like any other (section 36): created, then merged
         json!({"from_stop_id": "prm_x", "into_stop_id": "KEEP1", "name": "X", "lat": 13.0, "lon": 80.2}),
         // 9: exists: the cells to create it are not used
         json!({"from_stop_id": "LIVE2", "into_stop_id": "KEEP2", "name": "X", "lat": 13.0, "lon": 80.2}),
@@ -523,12 +523,13 @@ async fn replay_false_and_bulk_stop_merges() {
     assert_eq!(row_codes(&out, 5), ["stop_is_station"], "{out}");
     assert_eq!(row_codes(&out, 6), ["into_merged_in_upload"], "{out}");
     assert_eq!(row_codes(&out, 7), ["merge_same_stop"], "{out}");
-    assert_eq!(row_codes(&out, 8), ["merge_prm_stop"], "{out}");
+    assert_eq!(out["rows"][7]["status"], json!("ok"), "{out}");
+    assert!(row_codes(&out, 8).is_empty(), "{out}");
     assert_eq!(row_codes(&out, 9), ["cells_not_used"], "{out}");
     assert_eq!(row_codes(&out, 10), ["stop_not_found"], "{out}");
     assert_eq!(row_codes(&out, 11), ["invalid_row"], "{out}");
-    // OLD1's create and merge, LIVEDUP's merge, LIVE2's merge
-    assert_eq!(out["summary"]["changes"], json!(4), "{out}");
+    // OLD1's create and merge, LIVEDUP's merge, prm_x's create and merge, LIVE2's merge
+    assert_eq!(out["summary"]["changes"], json!(6), "{out}");
     assert_eq!(out["changes_preview"][0]["op"], json!("create"), "{out}");
     assert_eq!(
         out["changes_preview"][0]["entity_key"],
