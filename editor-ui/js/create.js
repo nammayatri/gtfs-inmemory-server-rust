@@ -1,6 +1,7 @@
 // Creating things from the New menu: a stop placed on the map, and a route
 // whose stages are then chosen (docs section 18). Also the panel for a stop
-// that so far exists only in the draft. (New station is the station editor.)
+// that so far exists only in the draft, and a stop duplicated from another
+// (docs section 36). (New station is the station editor.)
 import { get, enc, ApiError } from "./api.js";
 import { state, setLeaveGuard, usesStages } from "./state.js";
 import { h, clear, toast, confirmDialog, debounce, fmtCoord, fmtMetres, haversine, myLocation, LOCATION_ROUGH_METRES, ID_RE, ID_RULE, PLATFORM_PLACEHOLDER, PLATFORM_HELP, descriptionField } from "./util.js";
@@ -8,7 +9,7 @@ import * as map from "./map.js";
 import { addChange, requireDraft, createdChange, createdStops, updateChange, removeChange } from "./drafts.js";
 import { problemList, editRouteRows } from "./editors.js";
 import { editRouteStages } from "./stages.js";
-import { pendingNotice, pendingActions, draftedPoints } from "./overlay.js";
+import { pendingNotice, pendingActions, draftedPoints, applyToStop } from "./overlay.js";
 import { nameHere } from "./trail.js";
 import { undoScope } from "./undo.js";
 
@@ -21,20 +22,85 @@ async function emptyListHash() {
   return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+// ------------------------------------------------------------------ duplicate a stop
+// What a copy carries that the form does not show (docs section 36): the stop's
+// names in other languages and the rest of its stops.txt row. Never its id or
+// stop code (the copy answers to its own), its routes, station or geofence.
+const CARRIED = [
+  ["regional_name", "regional name"], ["hindi_name", "Hindi name"], ["tts_stop_name", "spoken name"],
+  ["zone_id", "fare zone"], ["stop_url", "web page"], ["stop_timezone", "time zone"],
+  ["wheelchair_boarding", "wheelchair boarding"], ["level_id", "level"], ["stop_access", "stop access"],
+];
+const given = (v) => v !== null && v !== undefined && v !== "";
+
+// The stop to copy, as the open draft has it: a live stop with the draft's edits
+// applied, or a stop only the draft creates. Throws what to tell the person.
+async function cloneSource(stopId) {
+  let live;
+  try {
+    live = await get(`feeds/${enc(state.feedId)}/stops/${enc(stopId)}`);
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 404)) throw e;
+    const ch = createdChange("stop", stopId);
+    if (!ch) throw new Error(`There is no stop ${stopId} to copy.`);
+    return { ...ch.after, stop_id: ch.entity_key, parent_station: null };
+  }
+  const label = `${live.name} (${stopId})`;
+  if (live.location_type === 1) throw new Error(`${label} is a station. Open one of its stops and duplicate that.`);
+  if (live.location_type !== 0) throw new Error(`${label} is not a stop buses call at, so it is not duplicated here.`);
+  if (live.deleted) throw new Error(`${label} is deleted, so it is not copied.`);
+  const o = applyToStop(live);
+  if (o.gone) {
+    throw new Error(o.gone.kind === "merge"
+      ? `Your draft merges ${label} into ${o.gone.into_stop_id}. Duplicate the stop that stays instead.`
+      : `Your draft deletes ${label}, so it is not copied.`);
+  }
+  // the draft's edits over the live row; the rest of stops.txt beside them
+  return { ...(live.gtfs || {}), ...o.row };
+}
+
+// A copy's starting point: the stop's name, label, description and position,
+// and every carried field it has.
+function copyOf(src) {
+  const out = { name: src.name, lat: src.lat, lon: src.lon, cloned_from: src.stop_id };
+  if (given(src.platform_code)) out.platform_code = src.platform_code;
+  if (given(src.description)) out.description = src.description;
+  for (const [k] of CARRIED) if (given(src[k])) out[k] = src[k];
+  return out;
+}
+
 // ------------------------------------------------------------------ new stop
 // `change`: an existing stop/create change in the draft, to edit instead.
-export async function newStop(change = null) {
+// `from`: the id of a stop to duplicate; the form starts as a copy of it.
+export async function newStop(change = null, { from = null } = {}) {
   if (!(await requireDraft(DRAFT_REASON))) {
-    location.hash = "#/";
+    location.hash = from ? `#/stop/${enc(from)}` : "#/";
     return;
   }
   map.clearRoute();
   map.clearFocus();
+  let source = null;   // the stop being duplicated, as the draft has it
+  if (from && !change) {
+    clear(panel(), h("section.section", h("p.empty", "Loading the stop to copy…")));
+    try {
+      source = await cloneSource(from);
+    } catch (e) {
+      clear(panel(), h("section.section",
+        h("a.crumb", { href: `#/stop/${enc(from)}` }, "Back to the stop"),
+        h("h1", "Duplicate stop"),
+        h("p.notice.error", { role: "alert" }, e.message)));
+      return;
+    }
+    map.focusStop(source, { zoom: 18 });
+  }
   let editing = change;
-  const start = editing ? editing.after : {};
+  const start = editing ? editing.after : source ? copyOf(source) : {};
+  // the stop this one copies: being made now, or a copy already in the draft
+  const cloneOf = start.cloned_from || null;
+  const carried = CARRIED.filter(([k]) => given(start[k]));
   let lat = start.lat ?? null, lon = start.lon ?? null;
   let dirty = false;
-  setLeaveGuard(() => (!dirty ? null : editing ? "Your changes to the new stop are not in the draft yet." : "The new stop is not in the draft yet."));
+  setLeaveGuard(() => (!dirty ? null : editing ? "Your changes to the new stop are not in the draft yet." : source ? "The copy is not in the draft yet." : "The new stop is not in the draft yet."));
   const touch = () => { dirty = true; };
 
   const description = descriptionField("new-stop-description", start.description);
@@ -65,7 +131,8 @@ export async function newStop(change = null) {
     } catch { /* the check is a courtesy */ }
     if (mine !== nearSeq) return;
     const near = [...createdStops(), ...live]
-      .filter((s) => s.location_type !== 1 && (!editing || s.stop_id !== editing.entity_key))
+      // the stop being copied has its own line in showWhere
+      .filter((s) => s.location_type !== 1 && (!editing || s.stop_id !== editing.entity_key) && (!source || s.stop_id !== source.stop_id))
       .map((s) => ({ s, d: haversine(lat, lon, s.lat, s.lon) }))
       .filter((x) => x.d <= 40)
       .sort((a, b) => a.d - b.d)
@@ -78,8 +145,13 @@ export async function newStop(change = null) {
       clear(where, h("p.notice", h("strong", "Not placed yet. "), "Click the map where the bus stops (the kerb)."));
       return;
     }
+    const apart = source ? haversine(lat, lon, source.lat, source.lon) : null;
     clear(where,
       h("p.hint", "Drag the amber pin on the map to adjust, or type the coordinates."),
+      source == null ? null : apart < 1
+        ? h("p.notice.warning", h("strong", `The copy is on top of ${source.name}. `),
+          "Drag the pin to where the bus stops for the copy: across the road, if it is the other kerb.")
+        : h("p.hint", `${fmtMetres(apart)} from ${source.name} (${source.stop_id}), the stop it is copied from.`),
       near.length ? h("div.notice.warning",
         h("p", h("strong", "Is this a stop that already exists?")),
         h("ul", near.map(({ s, d }) => h("li", `${s.name} (${s.stop_id}) is ${fmtMetres(d)} away${s.draft ? ", new in your draft" : ""}.`))),
@@ -166,6 +238,7 @@ export async function newStop(change = null) {
     setLeaveGuard(null);
     map.endModes();
     if (editing) location.hash = `#/stop/${enc(editing.entity_key)}`;
+    else if (source) location.hash = `#/stop/${enc(source.stop_id)}`;
     else location.hash = "#/";
   };
 
@@ -192,6 +265,11 @@ export async function newStop(change = null) {
       clear(problems, h("div.notice.error", { role: "alert" }, h("ul", errs.map((x) => h("li", x)))));
       return;
     }
+    // two stops at one point are what a merge takes away again
+    if (!editing && source && haversine(lat, lon, source.lat, source.lon) < 1
+      && !(await confirmDialog(`The copy is on top of ${source.name}`,
+        `It is at the same point as ${source.name} (${source.stop_id}). Two stops at one point are what a merge removes. Add it there anyway?`,
+        { confirm: "Add it there" }))) return;
     const after = { name, lat: round7(lat), lon: round7(lon) };
     const platform = f.platform.value.trim();
     if (platform) after.platform_code = platform;
@@ -203,6 +281,11 @@ export async function newStop(change = null) {
         res = await updateChange(editing, { ...editing.after, ...after, platform_code: platform || null, description: described || null, stop_id: editing.entity_key });
       } else {
         if (id) after.stop_id = id;
+        // a copy carries what the form does not show, and names what it copies
+        if (cloneOf) {
+          for (const [k] of carried) after[k] = start[k];
+          after.cloned_from = cloneOf;
+        }
         res = await addChange({ entity: "stop", op: "create", entity_key: id, after }, { merge: false });
       }
       if (!res) return;
@@ -219,17 +302,28 @@ export async function newStop(change = null) {
       }
       setLeaveGuard(null);
       map.endModes();
-      added(ch, !!change);
+      added(ch, !!change, { station: source ? source.parent_station : null });
     } catch (e) {
       clear(problems, h("p.notice.error", e.message));
     }
   };
 
+  // what a copy takes from the stop it copies, and what it does not
+  function copyNote() {
+    const what = source ? `${source.name} (${source.stop_id})` : cloneOf;
+    return h("div.notice", { id: "stop-copy-note" },
+      h("p", h("strong", `A copy of ${what}. `),
+        "It starts with that stop's name, platform label, description and position",
+        carried.length ? `, and its ${carried.map(([, label]) => label).join(", ")}` : "", "."),
+      h("p", "Not copied: its routes (add the copy to a route's stop list), its station, its geofence, and its id and stop code - the copy answers to its own."));
+  }
+
   clear(panel(), h("form", { novalidate: true, on: { submit: save, input: touch } },
     h("section.section",
-      h("button.btn.quiet.small", { type: "button", style: "justify-self:start", on: { click: cancel } }, editing ? "Back to the stop" : "Back to the map"),
-      h("h1", editing ? `Edit new stop ${start.name}` : "New stop"),
+      h("button.btn.quiet.small", { type: "button", style: "justify-self:start", on: { click: cancel } }, editing || source ? "Back to the stop" : "Back to the map"),
+      h("h1", editing ? `Edit new stop ${start.name}` : source ? `Duplicate ${source.name}` : "New stop"),
       h("p.hint", `It goes into draft "${state.draft.title}". Nothing changes for passengers until someone else approves the draft and it is committed.`),
+      cloneOf ? copyNote() : null,
       h("h2", "1. Place it"),
       where,
       h("div.btn-row", locBtn),
@@ -241,15 +335,19 @@ export async function newStop(change = null) {
       h("h2", "2. Name it"),
       h("label.field", { for: "new-stop-name" }, h("span", "Name passengers see"), f.name),
       h("label.field", { for: "new-stop-platform" }, h("span", "Platform label (optional)"), f.platform,
-        h("span.hint", PLATFORM_HELP)),
+        h("span.hint", PLATFORM_HELP),
+        source && given(source.platform_code)
+          ? h("span.hint", `Copied from ${source.name}. A label like “Towards …” says which way the buses go: change it if the copy is on the other side of the road.`)
+          : null),
       description.el,
       h("label.field", { for: "new-stop-id" }, h("span", "Stop id (optional)"), f.id,
         h("span.hint", editing ? "The id cannot change once the stop is in the draft." : `Leave empty and the editor makes one, like ed_1a2b3c4d5e. ${ID_RULE}`)),
       problems),
     h("div.sticky-actions", h("div.btn-row",
-      h("button.btn", { type: "submit" }, editing ? "Update in draft" : "Add stop to draft"),
+      h("button.btn", { type: "submit" }, editing ? "Update in draft" : source ? "Add copy to draft" : "Add stop to draft"),
       h("button.btn.secondary", { type: "button", on: { click: cancel } }, "Cancel"))),
   ));
+  if (source) nameHere(`Duplicate ${source.name}`);
   showWhere();
   if (lat != null) checkNearby();
   // a stop not placed yet starts at the person's location
@@ -257,17 +355,22 @@ export async function newStop(change = null) {
   f.name.focus();
 }
 
-function added(ch, updated) {
+// `station`: the station of the stop a copy was made from, which the copy is not in.
+function added(ch, updated, { station = null } = {}) {
   const a = ch.after;
   clear(panel(),
     h("section.section",
-      h("p.notice.ok", { role: "status" }, h("strong", updated ? "New stop updated in your draft" : "New stop added to your draft")),
+      h("p.notice.ok", { role: "status" }, h("strong", updated ? "New stop updated in your draft" : a.cloned_from ? "Copy added to your draft" : "New stop added to your draft")),
       h("div.title-block",
         h("h1", a.name),
         h("p.ids", `Stop id ${ch.entity_key}${!a.platform_code ? "" : `, ${a.platform_code}`}`),
         a.description ? h("p.stop-description", a.description) : null),
-      h("dl.facts", h("dt", "Position"), h("dd", `${fmtCoord(a.lat)}, ${fmtCoord(a.lon)}`)),
+      h("dl.facts", h("dt", "Position"), h("dd", `${fmtCoord(a.lat)}, ${fmtCoord(a.lon)}`),
+        a.cloned_from ? [h("dt", "Copied from"), h("dd", h("a", { href: `#/stop/${enc(a.cloned_from)}` }, a.cloned_from))] : null),
       h("p.hint", "The stop is created when the draft is committed. For buses to call at it, add it to a route: open the route, choose Edit stop list, then Add stop. Stops new in your draft are offered there, and shown in amber on the map."),
+      station ? h("p.hint", "The stop it copies is a platform of station ",
+        h("a", { href: `#/stop/${enc(station)}` }, station),
+        ". The copy is not: to make it one, open the station, choose Edit station and click the copy on the map.") : null,
       h("div.btn-row",
         h("button.btn", { type: "button", on: { click: () => newStop() } }, "Add another stop"),
         h("a.btn.secondary", { href: `#/drafts/${enc(state.draft.change_set_id)}` }, "Open the draft"),
@@ -291,9 +394,11 @@ export function showDraftStop(ch) {
       pendingNotice(pendingActions("stop", ch.entity_key), { intro: `This stop is new in your draft "${state.draft.title}". It does not exist for passengers until the draft is committed.` }),
       h("dl.facts",
         h("dt", "Position"), h("dd", `${fmtCoord(a.lat)}, ${fmtCoord(a.lon)}`),
-        a.platform_code ? [h("dt", "Platform"), h("dd", a.platform_code)] : null),
+        a.platform_code ? [h("dt", "Platform"), h("dd", a.platform_code)] : null,
+        a.cloned_from ? [h("dt", "Copied from"), h("dd", h("a", { href: `#/stop/${enc(a.cloned_from)}` }, a.cloned_from))] : null),
       h("div.btn-row",
         h("button.btn", { type: "button", on: { click: () => newStop(ch) } }, "Edit"),
+        h("a.btn.secondary", { href: `#/new/stop?from=${enc(ch.entity_key)}` }, "Duplicate…"),
         h("button.btn.danger", { type: "button", on: { click: async () => {
           if (!(await confirmDialog("Remove this new stop from the draft?", `${a.name} (${ch.entity_key}) will not be created. A route stop list in the draft that uses it will show a problem.`, { confirm: "Remove from draft", danger: true }))) return;
           try {

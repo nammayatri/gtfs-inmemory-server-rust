@@ -893,6 +893,11 @@ def validate_change(store, g, ch, before, final, live, route_editors):
         if norm_name(frm["name"]) != norm_name(into["name"]):
             err("merge_names_differ", f"The names differ: {frm['name']} and {into['name']}. The stop that stays is "
                                       f"called {kept_name}.", level="warning")
+        # a prm_ (premium) stop merges since docs section 36, with a word to the reviewer
+        premium = [x for x in (key, into_id) if x.startswith("prm_")]
+        if premium:
+            err("merge_prm_stop", f"{' and '.join(premium)} {'is' if len(premium) == 1 else 'are'} a premium (prm_) "
+                                  f"stop, curated by hand; check the merge is meant", level="warning")
         return out
 
     if e == "stop":

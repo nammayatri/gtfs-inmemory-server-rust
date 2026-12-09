@@ -519,7 +519,6 @@ async fn review_merge_and_context() {
         (rs, "NOPE", "stop_not_found"),
         (rs, "GONE", "stop_deleted"),
         (rs, "ST", "stop_is_station"),
-        (rp, "prm_1", "merge_prm_stop"),
     ] {
         let (s, dry, _) = call!(&app, get(&viewer, review, &format!("?stop_id={into}")));
         assert_eq!(s, 200, "{into}: {dry}");
@@ -537,6 +536,23 @@ async fn review_merge_and_context() {
             assert!(dry["detour_m_after"].is_null(), "{dry}");
         }
     }
+    // a prm_ stop merges like any other since section 36: the merge warns
+    let (s, dry, _) = call!(&app, get(&viewer, rp, "?stop_id=prm_1"));
+    assert_eq!(s, 200, "{dry}");
+    assert_eq!(
+        codes(&dry["merge_problems"]),
+        vec!["merge_prm_stop"],
+        "{dry}"
+    );
+    assert!(dry["merge_problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|p| p["level"] == "warning"
+            && p["message"]
+                .as_str()
+                .unwrap()
+                .contains("prm_1 is a premium (prm_) stop")));
     let (_, dry, _) = call!(&app, get(&viewer, rp, "?stop_id=Q"));
     let repeat = dry["merge_problems"]
         .as_array()

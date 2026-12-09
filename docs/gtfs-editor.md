@@ -906,7 +906,7 @@ back afterwards. `--only map,stations,...` runs a subset.
 
 | entity / op | `after` | validation |
 |---|---|---|
-| `stop` / `create` | `{stop_id?, name, lat, lon, stop_code?, platform_code?, description?, regional_name?, hindi_name?}` | as above; **`stop_id` may be omitted**: the server mints `ed_` + 10 lower-case hex (unused) and returns it in the change (`entity_key` and `after.stop_id`) |
+| `stop` / `create` | `{stop_id?, name, lat, lon, stop_code?, platform_code?, description?, regional_name?, hindi_name?, cloned_from?}` | as above; **`stop_id` may be omitted**: the server mints `ed_` + 10 lower-case hex (unused) and returns it in the change (`entity_key` and `after.stop_id`). `cloned_from`: the stop a duplicate was made from (section 36) |
 | `route` / `create` | `{route_id, short_name, long_name?, route_type?, color?, agency_id?}` | `entity_key` = `route_id`; id unused (409-style row error `route_exists`); same id charset as stops; `route_type` defaults to 3, `agency_id` to the feed's usual one; `short_name` required |
 | `route` / `delete` | `null` | soft delete (`deleted = true`); refused while another pending change in the set edits the route |
 | `station` / `create`, `update` | may carry `members: [{stop_id, platform_code?}]` instead of `member_stop_ids` | as before; `platform_code` ≤ 120 chars; a station change that came from a proposal carries `proposal_id` |
@@ -971,8 +971,7 @@ guess.
   [{route_id, short_name, sequences: [...]}]}` (the live routes calling the from
   stop).
 - **Errors**: both stops exist, are not deleted, have `location_type` 0 (never a
-  station: `stop_is_station`), neither id starts with `prm_`
-  (`merge_prm_stop`), and they are different ids (`merge_same_stop`);
+  station: `stop_is_station`), and they are different ids (`merge_same_stop`);
   `merge_would_repeat_stop` when after the switch some live route would call the
   same stop on two consecutive served rows (row order by `sequence`; ROUTE
   CORRECTION, JUMP STOP and HIDDEN STOP rows are not served and do not separate
@@ -983,7 +982,8 @@ guess.
   `route_stops` row).
 - **Warnings**: `merge_same_route_twice` (a route calls both stops, not back to
   back), `merge_far_apart` (more than 150 m apart; the message says the
-  distance), `merge_names_differ`.
+  distance), `merge_names_differ`, `merge_prm_stop` (either id starts with
+  `prm_`; until 2026-12-09 that was an error, section 36).
 - **Apply** (preview replay and commit, the same code path):
   1. `UPDATE gtfs_route_stop SET stop_id = into WHERE gtfs_id = g AND stop_id =
      from`. Each row keeps its `stop_name_override`; a moved row without one gets
@@ -1602,12 +1602,12 @@ current version, `after` = `{into_stop_id, into_row_version (live), keep_name
   (`service::add_change_to`), and judged by the merge's own validation
   (`service::findings_for` runs the draft plus this merge through `evaluate`, in a
   savepoint that is rolled back, before anything is stored). An **error** there —
-  `merge_would_repeat_stop`, `merge_prm_stop`, `merge_same_stop`,
+  `merge_would_repeat_stop`, `merge_same_stop`,
   `stop_is_station`, `stop_not_found`, `stop_deleted`, `stop_merged_away` —
   refuses the call: 400 `review_has_problems`, `details.problems: [{level, code,
   message}]` (the warnings are listed there too). **Warnings** —
-  `merge_far_apart`, `merge_names_differ`, `merge_same_route_twice` — do not, and
-  come back as `warnings`.
+  `merge_far_apart`, `merge_names_differ`, `merge_same_route_twice`,
+  `merge_prm_stop` — do not, and come back as `warnings`.
 - Status goes the way `/move` and `/split` go, by the same code
   (`may_add_action`, 409 `review_in_other_draft`, 409 `review_not_pending`,
   pending again when the change is removed or the draft discarded, `committed` on
@@ -5233,7 +5233,7 @@ the draft as it stands:
 | `stop_is_station` (error) | either side is a station |
 | `stop_deleted`, `stop_merged_away` (error) | the stop kept is deleted or merged away (live or by the draft), or the stop that goes is already merged into another stop |
 | `into_merged_in_upload` (error) | the stop kept is merged away by another row of the same upload |
-| `merge_same_stop`, `merge_prm_stop` (error) | as a single merge change |
+| `merge_same_stop` (error) | as a single merge change (a `prm_` stop merges, section 36; its `merge_prm_stop` warning is the draft's, not the row's) |
 | `duplicate_in_upload` (error) | two rows for one `from_stop_id` |
 | `unchanged` (warning, no change) | the stop that goes is already merged into this stop, live or by the draft |
 | `cells_not_used` (warning) | the stop that goes exists, and the row gives name, lat or lon anyway |
@@ -6689,3 +6689,104 @@ and the route's page carry `served: null` in an app without GIMS data.
 `dev/ui_smoke.mjs --served`: a served route's page (its count, the tables' count
 beneath, no notice), an unserved one's (the notice, none served), and both in
 the routes page's Trips column.
+
+## 36. prm_ stops merge, and a stop is duplicated (2026-12-09)
+
+Asked for: "allow gtfs editor to merge prm_ bus stops also and add option to
+duplicate/clone a existing stop".
+
+### 36.1 A prm_ stop merges like any other
+
+`stop` / `merge` refused a change with a `prm_` id on either side
+(`merge_prm_stop`, an error), as a shape check, so a single change, a bulk
+`stop_merges` row and a coordinate review's merge (section 8.2) were all
+refused before the draft saw them. The rule came from nandi's cleanup pipeline,
+where `prm_` stops - the hand-curated stops of the premium services, P91 and
+P570S, 62 ids on 4 routes - are frozen: no automated stage may move, rename or
+merge them. It never needed to bind a person. Ops edit the editor database by
+hand and a second person approves every draft, and nothing downstream reads a
+`prm_` id as a promise: nandi's freeze (`s11_publish_master.py`) checks the
+pipeline's own input file, never the editor; GIMS follows a merged-away `prm_`
+id to its survivor like any other (section 1); and the stations, stop details
+and namesake tools in nandi skip `prm_` ids when they propose, which does not
+stop a person.
+
+The case that asked for it is in the data: `prm_60eae26809` and `60eae26809`,
+both Kilambakkam Bus Terminus, 0.55 m apart - P91 calls at one, every other
+route at the other.
+
+So the shape check no longer looks at `prm_`, and `merge_prm_stop` is now a
+**warning** of the merge itself (`service::stop_merge`, beside
+`merge_names_differ`): "`prm_60eae26809` is a premium (prm_) stop, curated by
+hand; check the merge is meant". As everywhere a warning does not block submit
+or commit; it is there so the person approving sees a premium stop is in the
+draft. Merged either way: a `prm_` id merged away answers as its survivor, and
+a stop merged into a `prm_` id puts its routes on that id.
+
+A bulk `stop_merges` row with a `prm_` id is now an ordinary row (`ok`); the
+warning shows on the draft once the row's change is in it, as
+`merge_names_differ` does. A coordinate review's dry question
+(`GET /position-reviews/{id}?stop_id=`) lists it among the `merge_problems`, as a
+warning.
+
+### 36.2 Duplicating a stop
+
+A stop's page has **Duplicate stop…** (editors, a stop - never a station - that
+the draft does not delete or merge away), and a stop new in the draft has
+**Duplicate…** on its panel. Both open `#/new/stop?from=<stop id>`: the New stop
+form, started as a copy of that stop **as the draft has it** - the draft's
+rename, move or label edit applied, and for a stop only the draft creates, that
+create's fields.
+
+It is the usual case of a stop that exists on one side of the road and is
+missing on the other: same name, the other kerb. So the copy starts with the
+stop's name, platform label, description and position, and carries, unseen,
+its regional and Hindi names and the rest of its `stops.txt` row
+(`tts_stop_name`, `zone_id`, `stop_url`, `stop_timezone`,
+`wheelchair_boarding`, `level_id`, `stop_access`); the form lists which of
+those it has. Not copied, and the form says so:
+
+| not copied | why |
+|---|---|
+| its id | the copy is a new stop: a typed id or a minted `ed_` one |
+| its stop code | a stop answers to its code (section 1); the copy's defaults to its own id |
+| its routes | add the copy to a route's stop list |
+| its station | `parent_station` is set by a station change only (`use_station_change`); the panel after saving links the station, whose editor can pick the copy on the map |
+| its geofence | a geofence is drawn around one point (section 24) |
+| `cluster_id`, `unserviceable`, `is_depot` | the pipeline's cluster of the stop; and a new stop is in use and not a depot until someone says so |
+
+The form starts the pin on top of the stop and says so ("The copy is on top
+of ..."), ringing the stop on the map, so the person drags it to the other kerb;
+once moved, it says how far the copy is from the stop. Saved still on top of it,
+it asks first: two stops at one point are what a merge removes. The platform
+label carries a note - a label like "Towards ..." says which way buses go, and
+the other kerb's buses go the other way.
+
+The change is a plain `stop` / `create` with one more key, `cloned_from` (the
+stop's id), so it is validated, previewed, approved and committed like any new
+stop. `cloned_from` is a stop id (`invalid_id` otherwise) and never the stop's
+own (`invalid_payload`); the server does not require it to name a live stop - a
+stop deleted since is still where the copy came from. Commit writes it into
+the new stop's provenance, `{"cloned_from": "<id>"}`; the draft's change shows
+it, and the panels of the new stop say "Copied from" with a link. There is no
+separate clone endpoint, unlike a route (section 34.2): a route's clone is many
+changes in one transaction, a stop's is one change the form already makes.
+
+### 36.3 Tests
+
+`src/editor/validation.rs` (unit): a `prm_` merge's shape is fine either way;
+`cloned_from` accepted, null, its own id, not a string, not an id.
+`tests/editor_create_flow.rs`: a duplicate added with `cloned_from` and its
+carried fields, the two refusals, and after the commit the new stop's own stop
+code, its regional name and wheelchair boarding, and `provenance.cloned_from`
+(none on a stop made from nothing). `tests/editor_review_merge_flow.rs`: a
+reviewed stop merged into a `prm_` stop answers one warning, `merge_prm_stop`.
+`tests/editor_fast_writes_flow.rs`: a bulk merge row with a `prm_` id is `ok`
+and its create and merge are among the upload's changes.
+`dev/ui_smoke.mjs --stop-clone` against `dev/mock_server.py`: Duplicate stop on
+a stop's page, the form started as the stop (name, position, no id, the note of
+what is and is not copied), the question when saved on top of the stop, the
+distance once moved, the change in the draft (new id, `cloned_from`, no stop
+code), Duplicate on a stop new in the draft, a stop that is not there; and
+`prm_60eae26809` merged into `60eae26809` with `merge_prm_stop` a warning and the
+draft still submittable.

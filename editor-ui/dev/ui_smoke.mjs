@@ -14,6 +14,7 @@
 //   node dev/ui_smoke.mjs --map-tiles        # only the base map, OpenStreetMap or Google Maps JS (section 30)
 //   node dev/ui_smoke.mjs --routes-page      # only the routes page: list, clone, export (section 34)
 //   node dev/ui_smoke.mjs --served           # only whether passengers get a route (section 35)
+//   node dev/ui_smoke.mjs --stop-clone       # only a stop duplicated, and a prm_ stop merged (section 36)
 //
 // Every flow runs through the real UI: sign-in, TOTP enrolment; the map (stop
 // labels, clicking stops while a route or stop is open, the search list above the
@@ -2309,6 +2310,86 @@ async function routesPageFlow() {
   await type("#routes-q", "");
 }
 
+// Docs section 36: a stop duplicated from its page - the form starts as the
+// stop, a copy left on top of it is asked about, and the copy goes into the
+// draft naming what it copies, under its own id and with no stop code; a stop
+// new in the draft offers Duplicate too; and a prm_ stop merges into its
+// duplicate with a warning, where it used to be refused.
+async function stopCloneFlow() {
+  const src = await api("feeds/chennai_bus/stops/4727ffc0ce");
+  if (!check(src && src.stop_id === "4727ffc0ce" && src.location_type === 0, "set-up: a stop to duplicate")) return;
+  await go(`#/stop/${src.stop_id}`);
+  await waitFor(`!!document.getElementById("duplicate-stop")`, "Duplicate stop on a stop's page");
+  await shot("sc-01-stop");
+  await clickSel("#duplicate-stop", "Duplicate stop");
+  await sleep(300);
+  if (await evaluate(`!!document.querySelector("dialog #new-draft-title")`)) await chooseNewDraft("Smoke: stop copies");
+  await waitFor(`!!document.getElementById("stop-copy-note")`, "the duplicate form");
+  check((await evaluate("location.hash")) === `#/new/stop?from=${src.stop_id}`, "the form has its own address");
+  check(await evaluate(`document.getElementById("new-stop-name").value`) === src.name, "the copy starts with the stop's name");
+  check(Number(await evaluate(`document.getElementById("new-stop-lat").value`)) === src.lat
+    && Number(await evaluate(`document.getElementById("new-stop-lon").value`)) === src.lon, "and at the stop's position");
+  check(await evaluate(`document.getElementById("new-stop-id").value`) === "", "but not with its id");
+  check((await text("#stop-copy-note")).includes(`A copy of ${src.name} (${src.stop_id})`), "the form says what it copies");
+  check((await text("#stop-copy-note")).includes("Not copied: its routes"), "and what it does not");
+  check((await text("#panel")).includes(`The copy is on top of ${src.name}`), "a copy still on the stop says so");
+  check((await text("#panel")).includes("Duplicate " + src.name), "the heading names the stop being copied");
+  await shot("sc-02-form");
+  // left on top of the stop, it is asked about first
+  await click("Add copy to draft", ".sticky-actions");
+  await waitFor(`(document.querySelector("dialog")?.innerText || "").includes("on top of")`, "the copy on top of the stop is asked about");
+  await click("Cancel", "dialog");
+  check(!(await text("#panel")).includes("Copy added to your draft"), "and nothing is added when that is cancelled");
+  // the other kerb, 20 m north
+  await type("#new-stop-lat", String(Math.round((src.lat + 0.00018) * 1e7) / 1e7));
+  await sleep(700);
+  check(/2\d m from /.test(await text("#panel")), "the form says how far the copy is from the stop");
+  await type("#new-stop-platform", "Towards smoke");
+  await click("Add copy to draft", ".sticky-actions");
+  await waitFor(`document.getElementById("panel").innerText.includes("Copy added to your draft")`, "the copy in the draft");
+  check((await text("#panel")).includes("Copied from"), "the copy's panel says what it was copied from");
+  await shot("sc-03-added");
+  const draftId = await activeDraftId();
+  let draft = await api(`change-sets/${draftId}`);
+  const made = (draft.changes || []).find((c) => c.entity === "stop" && c.op === "create" && c.after.cloned_from === src.stop_id);
+  check(!!made, "the draft holds a stop/create naming the stop it copies");
+  if (made) {
+    check(made.entity_key !== src.stop_id && /^ed_[0-9a-f]{10}$/.test(made.entity_key), `under a new id (${made.entity_key})`);
+    check(made.after.name === src.name && made.after.platform_code === "Towards smoke", "with the stop's name and the label typed");
+    check(!("stop_code" in made.after), "and no stop code: the copy answers to its own id");
+    // a stop new in the draft is duplicated too
+    await go(`#/stop/${made.entity_key}`);
+    await waitFor(`document.getElementById("panel").innerText.includes("new in your draft")`, "the copy's own page");
+    check((await text("#panel")).includes(`Copied from`), "the draft stop says what it copies");
+    await click("Duplicate…", "#panel");
+    await waitFor(`!!document.getElementById("stop-copy-note")`, "a duplicate of the draft stop");
+    check(await evaluate(`document.getElementById("new-stop-platform").value`) === "Towards smoke", "it starts as the draft has the stop");
+    await click("Cancel", ".sticky-actions");
+    await waitFor(`location.hash === ${JSON.stringify(`#/stop/${made.entity_key}`)}`, "cancel goes back to the stop copied");
+  }
+  // a stop that is not there
+  await go("#/new/stop?from=NO_SUCH_STOP");
+  await waitFor(`document.getElementById("panel").innerText.includes("There is no stop NO_SUCH_STOP to copy")`, "a stop that is not there is said so");
+
+  // ---- a prm_ stop merged into its duplicate: a warning, not a refusal
+  await go("#/merge/prm_60eae26809?with=60eae26809");
+  await waitFor(`!!document.querySelector("table.compare")`, "compare a prm_ stop with the stop beside it");
+  await shot("sc-04-prm-compare");
+  await click("Add merge to draft", ".sticky-actions");
+  await waitFor(`document.querySelector("dialog")?.innerText.includes("Add this merge")`, "merge confirmation");
+  await click("Add merge to draft", "dialog");
+  await waitFor(`document.getElementById("panel").innerText.includes("Merge added to your draft")`, "the prm_ merge in the draft");
+  check(!(await text("#panel")).includes("cannot be submitted"), "a prm_ merge does not stop the draft being submitted");
+  draft = await api(`change-sets/${draftId}`);
+  const merge = (draft.changes || []).find((c) => c.entity === "stop" && c.op === "merge" && [c.entity_key, c.after.into_stop_id].includes("prm_60eae26809"));
+  const found = (draft.validation || []).filter((v) => merge && v.change_id === merge.change_id);
+  check(!!merge, "the draft holds the prm_ merge");
+  check(found.some((v) => v.code === "merge_prm_stop" && v.level === "warning"), `merge_prm_stop is a warning (${JSON.stringify(found.map((v) => [v.code, v.level]))})`);
+  check(!found.some((v) => v.level === "error"), "and the merge has no error");
+  check(draft.can_submit !== false, "the draft can be submitted");
+  await shot("sc-05-prm-merged");
+}
+
 async function mapTilesFlow() {
   const setTiles = (m) => evaluate(`fetch("/__dev/map-tiles", { method: "POST", credentials: "same-origin",
     headers: { "Content-Type": "application/json" }, body: ${JSON.stringify(JSON.stringify(m))} }).then((r) => r.json())`);
@@ -2830,6 +2911,30 @@ if (process.argv.includes("--routes-page")) {
     await load(UI);
     await signIn("editor1@nammayatri.in");
     await routesPageFlow();
+    check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? `: ${consoleErrors.slice(0, 5).join(" | ")}` : ""}`);
+  } catch (e) {
+    failures.push(e.message);
+    console.log(`FAIL ${e.message}`);
+  } finally {
+    try { ws?.close(); } catch { /* ignore */ }
+    chrome.kill();
+    await sleep(800);
+    if (chrome.exitCode === null && chrome.signalCode === null) chrome.kill("SIGKILL");
+  }
+  console.log(`\n${failures.length ? `${failures.length} failure(s)` : "all passed"}; screenshots in ${SHOTS}`);
+  process.exit(failures.length ? 1 : 0);
+}
+
+// ---- only a stop duplicated, and a prm_ stop merged
+if (process.argv.includes("--stop-clone")) {
+  try {
+    await connect();
+    await send("Page.enable");
+    await send("Runtime.enable");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await load(UI);
+    await signIn("editor1@nammayatri.in");
+    await stopCloneFlow();
     check(consoleErrors.length === 0, `no console errors${consoleErrors.length ? `: ${consoleErrors.slice(0, 5).join(" | ")}` : ""}`);
   } catch (e) {
     failures.push(e.message);

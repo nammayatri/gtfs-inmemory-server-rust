@@ -455,6 +455,46 @@ async fn create_merge_bulk_and_proposals() {
     assert_eq!(created["after"]["stop_id"], minted.as_str());
     assert_eq!(b["change_id"], created["change_id"]);
 
+    // a duplicate of S1 (section 36): a plain stop/create that names what it copies
+    let (s, b, _) = call!(
+        &app,
+        add(
+            &editor_c,
+            &c1,
+            json!({"entity": "stop", "op": "create", "after": {
+        "name": "STOP 1", "lat": 13.0002, "lon": 80.2001, "platform_code": "Towards STOP 2",
+        "regional_name": "நிறுத்தம் 1", "wheelchair_boarding": 1, "cloned_from": "S1"}})
+        )
+    );
+    assert_eq!(s, 201, "{b}");
+    assert!(errors(&b).is_empty(), "{b}");
+    let copy = b["changes"].as_array().unwrap().last().unwrap().clone();
+    let copy_id = copy["entity_key"].as_str().unwrap().to_string();
+    assert!(copy_id.starts_with("ed_") && copy_id != "S1", "{copy}");
+    assert_eq!(copy["after"]["cloned_from"], "S1", "{copy}");
+    // a stop is not a copy of itself, and cloned_from is an id
+    for (after, code) in [
+        (
+            json!({"stop_id": "SELF1", "name": "X", "lat": 13.0, "lon": 80.2, "cloned_from": "SELF1"}),
+            "invalid_payload",
+        ),
+        (
+            json!({"name": "X", "lat": 13.0, "lon": 80.2, "cloned_from": "not an id"}),
+            "invalid_id",
+        ),
+    ] {
+        let (s, b, _) = call!(
+            &app,
+            add(
+                &editor_c,
+                &c1,
+                json!({"entity": "stop", "op": "create", "after": after})
+            )
+        );
+        assert_eq!((s, code_of(&b)), (400, "invalid_change"), "{b}");
+        assert_eq!(b["error"]["details"]["code"], code, "{b}");
+    }
+
     // a route, its entity_key taken from after; defaults written into the change
     let (s, b, _) = call!(
         &app,
@@ -682,6 +722,39 @@ async fn create_merge_bulk_and_proposals() {
     assert_eq!(
         stop.get::<Option<String>, _>("platform_code").as_deref(),
         Some("Towards STOP 3")
+    );
+    // the duplicate: its own id and stop code, what it copied, and where from
+    let copied = sqlx::query(&format!(
+        "SELECT name, stop_code, platform_code, regional_name, wheelchair_boarding::int AS wb, \
+                provenance->>'cloned_from' AS cloned_from, deleted \
+         FROM gtfs_stop WHERE gtfs_id = '{FEED}' AND stop_id = '{copy_id}'"
+    ))
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(copied.get::<String, _>("name"), "STOP 1");
+    assert_eq!(
+        copied.get::<Option<String>, _>("stop_code").as_deref(),
+        Some(copy_id.as_str())
+    );
+    assert_eq!(
+        copied.get::<Option<String>, _>("regional_name").as_deref(),
+        Some("நிறுத்தம் 1")
+    );
+    assert_eq!(copied.get::<Option<i32>, _>("wb"), Some(1));
+    assert_eq!(
+        copied.get::<Option<String>, _>("cloned_from").as_deref(),
+        Some("S1")
+    );
+    assert!(!copied.get::<bool, _>("deleted"));
+    // a stop made from nothing says nothing of where it came from
+    assert_eq!(
+        scalar_text(
+            &pool,
+            format!("SELECT provenance->>'cloned_from' FROM gtfs_stop WHERE gtfs_id = '{FEED}' AND stop_id = '{minted}'")
+        )
+        .await,
+        None
     );
 
     // route delete: a soft delete, gone from the route list

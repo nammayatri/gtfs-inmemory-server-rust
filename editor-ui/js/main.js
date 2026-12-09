@@ -297,7 +297,9 @@ function route() {
   } else if (parts[0] === "new" && ["stop", "route", "station"].includes(parts[1])) {
     markNav("map"); showWorkspace(true);
     const [title, fn] = { stop: ["New stop", newStop], route: ["New route", newRoute], station: ["New station", newStation] }[parts[1]];
-    editorsOnly(title, () => fn());
+    // #/new/stop?from=<stop id> duplicates that stop (docs section 36)
+    const from = parts[1] === "stop" ? params.get("from") : null;
+    editorsOnly(from ? "Duplicate stop" : title, () => (from ? newStop(null, { from }) : fn()));
   } else if (parts[0] === "merge" && parts[1]) {
     markNav("map"); showWorkspace(true); showMerge(parts[1], params.get("with"));
   } else if (parts[0] === "station-merge" && parts[1]) {
