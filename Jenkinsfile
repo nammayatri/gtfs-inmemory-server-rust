@@ -2,7 +2,9 @@
 // (nandi's Jenkinsfile, stage "GTFS Data Image"; nandi's docs/RELEASE.md). It is
 // tagged <data>-<gims>, the data image's Nandi commit and this commit, so every
 // (data, code) pair is its own tag - the tag a release names. GIMS is released
-// in system-control-centre, not here.
+// in system-control-centre; with sccRelease this job does it itself, after the push
+// (stage Release GIMS in system-control-centre), and the Nandi job starts it that way
+// once Nandi is out (its sccReleaseGims).
 //
 // dataImage: the Nandi commit whose data image to build on, or `latest`. Left
 // empty - as it is when a push starts the job - nothing is built.
@@ -117,12 +119,19 @@ pipeline {
       choices: ['GCP', 'AWS', 'both'],
       description: 'Push to GCP Artifact Registry (ny-sandbox / ny-prod), AWS ECR (463356420488 sandbox / 147728078333 prod), or both.'
     )
+    booleanParam(
+      name: 'sccRelease',
+      defaultValue: false,
+      description: 'After the push, sign in to system-control-centre as the CI user, create the BECKN_GTFS_INMEMORY_DATA_SERVER release in app group GIMS approved (4 pods), and wait for it to COMPLETE. Prod only: needs targetEnv prod or both, and targetCloud GCP or both.'
+    )
   }
 
   environment {
     AWS_SANDBOX_ACCOUNT = '463356420488'
     AWS_PROD_ACCOUNT = '147728078333'
     IMAGE_NAME = 'gtfs-routes-service-rust'
+    // Prod's system-control-centre, which releases GIMS in GKE prod
+    SCC_URL = 'http://scc-backend.autopilot.svc.cluster.local'
   }
 
   stages {
@@ -136,6 +145,15 @@ pipeline {
             currentBuild.description = 'nothing built: no dataImage'
             echo "No dataImage given, so nothing is built. Run the job with dataImage = the Nandi commit whose data image to build on, or latest."
             return
+          }
+          if (params.sccRelease) {
+            // the release names the prod GKE image, so that is what must be pushed
+            if (!['prod', 'both'].contains(params.targetEnv) || !['GCP', 'both'].contains(params.targetCloud)) {
+              error "sccRelease releases the prod GCP image: targetEnv must be prod or both and targetCloud GCP or both, not ${params.targetEnv}/${params.targetCloud}"
+            }
+            if (env.BRANCH_NAME != 'main') {
+              error "sccRelease releases prod from main only, not ${env.BRANCH_NAME}"
+            }
           }
           // the data images live in the GIMS repo of ECR 147728078333
           def ecrHost = "${env.AWS_PROD_ACCOUNT}.dkr.ecr.ap-south-1.amazonaws.com"
@@ -187,6 +205,36 @@ pipeline {
         script {
           pushEverywhere("${env.IMAGE_NAME}:${env.IMAGE_TAG}", env.IMAGE_NAME, env.IMAGE_TAG)
           echo "GIMS image ${env.IMAGE_NAME}:${env.IMAGE_TAG} pushed to ${pushTargets().join(', ')}."
+        }
+      }
+    }
+
+    // sccRelease: GIMS to prod through system-control-centre, with the CI user.
+    // scripts/jenkins/scc_release.py signs in, creates the release (app group GIMS,
+    // a scheduler, 4 pods like every prod release of it), approves it, polls until
+    // SCC says COMPLETED and signs out. The version is this commit, as before
+    // (ff4870, ff4870v1, ...): a name SCC used before gets a v<hex> suffix, which is
+    // how a data-only change - the same GIMS commit on a new data image - is
+    // released. The image is the <data>-<gims> tag just pushed.
+    stage('Release GIMS in system-control-centre') {
+      when {
+        expression { return env.BUILD_GIMS == 'true' && params.sccRelease }
+      }
+      steps {
+        timeout(time: 120, unit: 'MINUTES') {
+          script {
+            withCredentials([usernamePassword(credentialsId: 'scc-nandi-ci-prod', usernameVariable: 'SCC_USER', passwordVariable: 'SCC_PASS')]) {
+              sh '''
+                set -eu
+                date_tag=$(date +%Y.%m.%d)
+                python3 scripts/jenkins/scc_release.py --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER --env PROD \
+                  --tracker-type BackendScheduler --pods 4 --compare-repo nammayatri/gtfs-inmemory-server-rust \
+                  --version "$LAST_COMMIT_HASH" --image "$IMAGE_TAG" --release-tag "GIMS_${date_tag}_${IMAGE_TAG}_PROD" \
+                  --release-manager automatic-from-jenkins \
+                  --note "GIMS $LAST_COMMIT_HASH on Nandi data ${IMAGE_TAG%-*}" --pre-approve --suffix-on-conflict
+              '''
+            }
+          }
         }
       }
     }
