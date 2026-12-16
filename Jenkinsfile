@@ -212,10 +212,10 @@ pipeline {
     // sccRelease: GIMS to prod through system-control-centre, with the CI user.
     // scripts/jenkins/scc_release.py signs in, creates the release (app group GIMS,
     // a scheduler, 4 pods like every prod release of it), approves it, polls until
-    // SCC says COMPLETED and signs out. The version is this commit, as before
-    // (ff4870, ff4870v1, ...): a name SCC used before gets a v<hex> suffix, which is
-    // how a data-only change - the same GIMS commit on a new data image - is
-    // released. The image is the <data>-<gims> tag just pushed.
+    // SCC says COMPLETED and signs out. The version is the <data>-<gims> tag itself
+    // (ffa048-ff4870), which is also the image: a new Nandi data image under the same
+    // GIMS commit is a new release. The GIMS commit alone (ff4870) would be "already
+    // running" and release nothing.
     stage('Release GIMS in system-control-centre') {
       when {
         expression { return env.BUILD_GIMS == 'true' && params.sccRelease }
@@ -228,8 +228,8 @@ pipeline {
                 set -eu
                 date_tag=$(date +%Y.%m.%d)
                 python3 scripts/jenkins/scc_release.py --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER --env PROD \
-                  --tracker-type BackendScheduler --pods 4 --compare-repo nammayatri/gtfs-inmemory-server-rust \
-                  --version "$LAST_COMMIT_HASH" --image "$IMAGE_TAG" --release-tag "GIMS_${date_tag}_${IMAGE_TAG}_PROD" \
+                  --tracker-type BackendScheduler --pods 4 \
+                  --version "$IMAGE_TAG" --image "$IMAGE_TAG" --release-tag "GIMS_${date_tag}_${IMAGE_TAG}_PROD" \
                   --release-manager automatic-from-jenkins \
                   --note "GIMS $LAST_COMMIT_HASH on Nandi data ${IMAGE_TAG%-*}" --pre-approve --suffix-on-conflict
               '''

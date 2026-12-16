@@ -291,7 +291,9 @@ class CiUser:
             data = None
         # a refusal is {"code": ..., "message": ...} or {"status": "ERROR", ...}
         refused = status >= 400 or (isinstance(data, dict) and (data.get("code") or data.get("status") == "ERROR"))
-        if refused:
+        # SCC honours is_approved on a create made by a signed-in account, so the release
+        # is usually approved already and a second approval is refused
+        if refused and "already approved" not in text:
             raise SccError(f"release {release_id} was created but not approved (HTTP {status}): {' '.join(text.split())[:200]}")
 
     def get(self, release_id: str, timeout: float) -> Tuple[int, str]:
