@@ -41,10 +41,11 @@ COPY dhall-configs ./dhall-configs
 # Preprocessed data from the pinned image, after the build so a data change doesn't bust the Rust cache.
 COPY --from=gtfsdata /data/ ./assets/
 
-# Pre-build snapshot.bin for fast boot (best-effort; pod falls back to JSON if skipped).
+# Pre-build snapshot.bin for fast boot. This is also the check that the code can read the data:
+# it fails if any feed of the data image, or its trips, cannot be served, and the image must not
+# be built then.
 RUN DHALL_CONFIG=./dhall-configs/dev/build_snapshot.dhall \
-    ./target/release/gtfs-routes-service --build-snapshot \
-    || echo "WARN: snapshot build skipped (data image had no preprocessed JSON); pod will use JSON path"
+    ./target/release/gtfs-routes-service --build-snapshot
 
 # Runtime stage
 FROM ubuntu:24.04

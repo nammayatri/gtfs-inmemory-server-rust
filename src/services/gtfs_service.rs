@@ -14,6 +14,7 @@ use crate::services::gtfs_db_source::{
 };
 use crate::services::operator::{is_supported_operator_gtfs_id, OperatorService};
 use crate::services::route_service_tiers;
+use crate::services::trip_service::check_shard;
 use crate::services::webhook;
 use crate::tools::error::{AppError, AppResult};
 use arc_swap::ArcSwap;
@@ -77,6 +78,61 @@ struct PreprocessedManifest {
     gtfs_feeds: Vec<String>,
     #[serde(default)]
     files: HashMap<String, ManifestFile>,
+}
+
+/// What the preprocessed files hold, feed by feed.
+#[derive(Default)]
+struct PreprocessedFeeds {
+    routes: Vec<NandiRoutesRes>,
+    patterns: Vec<NandiPatternDetails>,
+    stops: Vec<GTFSStop>,
+    /// The feeds whose rows are above.
+    loaded: HashSet<String>,
+    /// The feeds left out whole, each with what is wrong with it.
+    unreadable: BTreeMap<String, String>,
+}
+
+/// One preprocessed file, `{ gtfs_id -> rows }`, each feed's rows parsed apart
+/// from the others' so an error says whose it is. Empty if there is no such file.
+async fn read_feed_file<T: serde::de::DeserializeOwned>(
+    dir: &std::path::Path,
+    name: &str,
+) -> AppResult<HashMap<String, Result<Vec<T>, String>>> {
+    let path = dir.join(name);
+    if !path.exists() {
+        warn!("{} not found in {}", name, dir.display());
+        return Ok(HashMap::new());
+    }
+    let json = tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read {}: {}", name, e)))?;
+    let feeds: HashMap<String, &serde_json::value::RawValue> = serde_json::from_str(&json)
+        .map_err(|e| AppError::Internal(format!("Failed to parse {}: {}", name, e)))?;
+    Ok(feeds
+        .into_iter()
+        .map(|(gtfs_id, rows)| {
+            let rows = serde_json::from_str(rows.get()).map_err(|e| format!("{}: {}", name, e));
+            (gtfs_id, rows)
+        })
+        .collect())
+}
+
+async fn read_manifest(dir: &std::path::Path) -> AppResult<PreprocessedManifest> {
+    let raw = tokio::fs::read_to_string(dir.join("metadata.json"))
+        .await
+        .map_err(|e| AppError::Internal(format!("Failed to read metadata.json: {}", e)))?;
+    serde_json::from_str(&raw)
+        .map_err(|e| AppError::Internal(format!("Failed to parse metadata.json: {}", e)))
+}
+
+/// Whether `data` can answer for a feed: it has its routes, their stops and the
+/// order they come in.
+fn serves_feed(data: &GTFSData, gtfs_id: &str) -> bool {
+    data.routes_by_gtfs
+        .get(gtfs_id)
+        .is_some_and(|routes| !routes.is_empty())
+        && data.stops_by_gtfs.contains_key(gtfs_id)
+        && data.route_data_by_gtfs.contains_key(gtfs_id)
 }
 
 /// Trip details for `/example-trip`, keyed gtfs_id -> route code.
@@ -345,6 +401,7 @@ impl GTFSService {
         let dir = std::path::Path::new(&self.config.preprocessed_data_dir);
         let manifest = self.verify_preprocessed_manifest(dir).await?;
         let gated_sha = sha256_of_file(&dir.join("metadata.json")).await?;
+        Self::check_trip_shards(dir, &manifest).await?;
 
         info!("Building snapshot: parsing preprocessed JSON and constructing indices...");
         let build_start = std::time::Instant::now();
@@ -380,7 +437,36 @@ impl GTFSService {
         Ok(out_path)
     }
 
-    /// Load snapshot.bin: `Some` if valid+current (populates trip cache, re-applies polylines); `None` if absent/stale.
+    /// `/trip` reads the shards only when it is asked for a trip, so nothing but
+    /// this would notice a feed whose trips all 404.
+    async fn check_trip_shards(
+        dir: &std::path::Path,
+        manifest: &PreprocessedManifest,
+    ) -> AppResult<()> {
+        let mut unreadable = Vec::new();
+        for name in manifest.files.keys() {
+            if !name.starts_with("trip_stoptimes/") {
+                continue;
+            }
+            let shard = tokio::fs::read(dir.join(name))
+                .await
+                .map_err(|e| AppError::Internal(format!("Failed to read {}: {}", name, e)))?;
+            if let Err(e) = check_shard(&shard) {
+                unreadable.push(format!("{name}: {e}"));
+            }
+        }
+        if unreadable.is_empty() {
+            return Ok(());
+        }
+        unreadable.sort();
+        Err(AppError::Internal(format!(
+            "Trips of {} feeds cannot be served: {}",
+            unreadable.len(),
+            unreadable.join("; ")
+        )))
+    }
+
+    /// Load snapshot.bin: `Some` if valid, current and whole (populates trip cache, re-applies polylines); `None` otherwise.
     async fn try_load_snapshot(&self) -> AppResult<Option<GTFSData>> {
         let dir = std::path::Path::new(&self.config.preprocessed_data_dir);
         let snap_path = dir.join(SNAPSHOT_FILE);
@@ -408,6 +494,20 @@ impl GTFSService {
             warn!(
                 "Snapshot is stale (metadata.json changed since build: {} != {}); ignoring snapshot",
                 current_sha, snapshot.gated_sha
+            );
+            return Ok(None);
+        }
+
+        let missing: Vec<String> = read_manifest(dir)
+            .await?
+            .gtfs_feeds
+            .into_iter()
+            .filter(|feed| !serves_feed(&snapshot.data, feed))
+            .collect();
+        if !missing.is_empty() {
+            error!(
+                "Snapshot lacks feeds the manifest lists: {:?}; ignoring snapshot",
+                missing
             );
             return Ok(None);
         }
@@ -447,6 +547,12 @@ impl GTFSService {
     /// Build a complete `GTFSData`. Returns the example-trip details for
     /// preprocessed feeds alongside instead of writing them into the live cache,
     /// so a caller that swaps `data` can swap the cache with it.
+    ///
+    /// Complete, or an error: every feed the manifest lists is in it. To serve
+    /// the rest would turn one feed's bad data into 404s for its riders, and
+    /// nothing would say so. An error leaves them what they had - the image is
+    /// not built, the new pod does not take over from the old one, a refresh
+    /// keeps the data being served.
     async fn build_data(&self) -> AppResult<(GTFSData, Option<TripDetailsCache>)> {
         let mut temp_data = GTFSData::new();
         let mut preprocessed_trip_details_out: Option<TripDetailsCache> = None;
@@ -457,6 +563,8 @@ impl GTFSService {
 
         // Track which gtfs_ids have been loaded from preprocessed files
         let mut preprocessed_gtfs_ids: HashSet<String> = HashSet::new();
+        // Feeds the preprocessed files should have given us and did not, with why
+        let mut lost_feeds: BTreeMap<String, String> = BTreeMap::new();
 
         // ── When use_preprocessed_data is true: prefer preprocessed files; fall back to Nandi only on issue ──
         if self.config.use_preprocessed_data {
@@ -467,16 +575,20 @@ impl GTFSService {
             );
 
             match self.load_preprocessed_data(preprocessed_dir).await {
-                Ok((routes, patterns, stops, loaded_gtfs_ids)) => {
-                    if loaded_gtfs_ids.is_empty() {
+                Ok(feeds) => {
+                    for (gtfs_id, reason) in &feeds.unreadable {
+                        error!("Preprocessed feed {} is unusable: {}", gtfs_id, reason);
+                    }
+                    lost_feeds = feeds.unreadable;
+                    if feeds.loaded.is_empty() {
                         warn!(
                             "Preprocessed data directory had no feeds. Falling back to Nandi APIs."
                         );
                     } else {
-                        preprocessed_gtfs_ids = loaded_gtfs_ids;
-                        all_routes.extend(routes);
-                        all_pattern_details.extend(patterns);
-                        all_stops.extend(stops);
+                        preprocessed_gtfs_ids = feeds.loaded;
+                        all_routes.extend(feeds.routes);
+                        all_pattern_details.extend(feeds.patterns);
+                        all_stops.extend(feeds.stops);
                         info!(
                             "Using preprocessed data only for {} GTFS feeds: {:?} (Nandi not called)",
                             preprocessed_gtfs_ids.len(),
@@ -485,10 +597,20 @@ impl GTFSService {
                     }
                 }
                 Err(e) => {
-                    warn!(
+                    error!(
                         "Failed to load preprocessed data: {}. Falling back to Nandi APIs for all feeds.",
                         e
                     );
+                    // Nandi may not have them all
+                    if let Ok(manifest) =
+                        read_manifest(std::path::Path::new(preprocessed_dir)).await
+                    {
+                        lost_feeds = manifest
+                            .gtfs_feeds
+                            .into_iter()
+                            .map(|feed| (feed, e.to_string()))
+                            .collect();
+                    }
                 }
             }
         }
@@ -721,6 +843,25 @@ impl GTFSService {
         temp_data.stop_replacements_by_gtfs = db_stop_replacements;
         temp_data.db_trips_by_gtfs = db_trips;
 
+        // Nandi or the editor's tables may have served what the files could not
+        lost_feeds.retain(|feed, _| !serves_feed(&temp_data, feed));
+        if !lost_feeds.is_empty() {
+            return Err(AppError::Internal(format!(
+                "GTFS data would lack {} feeds: {}",
+                lost_feeds.len(),
+                lost_feeds
+                    .iter()
+                    .map(|(feed, reason)| format!("{feed} ({reason})"))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )));
+        }
+        if self.config.use_preprocessed_data && temp_data.routes_by_gtfs.is_empty() {
+            return Err(AppError::Internal(
+                "GTFS data would have no feed at all".to_string(),
+            ));
+        }
+
         let mem_stats = temp_data.memory_usage_bytes();
         info!(
             "GTFS data memory usage: ~{:.1} MB (routes: {:.1} KB, route_data: {:.1} KB, stops: {:.1} KB, geojson: {:.1} KB)",
@@ -735,16 +876,10 @@ impl GTFSService {
     }
 
     /// Load GTFS data from preprocessed JSON files produced by the Nandi
-    /// preprocessor pipeline. Returns (routes, patterns, stops, loaded_gtfs_ids).
-    async fn load_preprocessed_data(
-        &self,
-        preprocessed_dir: &str,
-    ) -> AppResult<(
-        Vec<NandiRoutesRes>,
-        Vec<NandiPatternDetails>,
-        Vec<GTFSStop>,
-        HashSet<String>,
-    )> {
+    /// preprocessor pipeline. A feed with anything unreadable in it, or one the
+    /// manifest lists without its routes, stops or patterns, is left out whole
+    /// and named in `unreadable`; the others load.
+    async fn load_preprocessed_data(&self, preprocessed_dir: &str) -> AppResult<PreprocessedFeeds> {
         let dir = std::path::Path::new(preprocessed_dir);
 
         // Check if directory exists
@@ -762,98 +897,66 @@ impl GTFSService {
             manifest.gtfs_feeds.len()
         );
 
-        let mut all_routes = Vec::new();
-        let mut all_patterns = Vec::new();
-        let mut all_stops = Vec::new();
-        let mut loaded_gtfs_ids = HashSet::new();
+        let mut routes = read_feed_file::<NandiRoutesRes>(dir, "routes.json").await?;
+        let mut stops = read_feed_file::<GTFSStop>(dir, "stops.json").await?;
+        let mut patterns = read_feed_file::<NandiPatternDetails>(dir, "patterns.json").await?;
 
-        // Load routes.json
-        let routes_path = dir.join("routes.json");
-        if routes_path.exists() {
-            let json = tokio::fs::read_to_string(&routes_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to read routes.json: {}", e)))?;
-            let routes_by_gtfs: HashMap<String, Vec<NandiRoutesRes>> = serde_json::from_str(&json)
-                .map_err(|e| AppError::Internal(format!("Failed to parse routes.json: {}", e)))?;
-            for (gtfs_id, routes) in routes_by_gtfs {
-                loaded_gtfs_ids.insert(gtfs_id.clone());
-                info!(
-                    "Loaded {} routes for gtfs_id={} from preprocessed files",
-                    routes.len(),
-                    gtfs_id
-                );
-                all_routes.extend(routes);
-            }
-        } else {
-            warn!("routes.json not found in {}", preprocessed_dir);
-        }
-
-        // Load stops.json
-        let stops_path = dir.join("stops.json");
-        if stops_path.exists() {
-            let json = tokio::fs::read_to_string(&stops_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to read stops.json: {}", e)))?;
-            let stops_by_gtfs: HashMap<String, Vec<GTFSStop>> = serde_json::from_str(&json)
-                .map_err(|e| AppError::Internal(format!("Failed to parse stops.json: {}", e)))?;
-            for (gtfs_id, stops) in stops_by_gtfs {
-                loaded_gtfs_ids.insert(gtfs_id.clone());
-                info!(
-                    "Loaded {} stops for gtfs_id={} from preprocessed files",
-                    stops.len(),
-                    gtfs_id
-                );
-                all_stops.extend(stops);
-            }
-        } else {
-            warn!("stops.json not found in {}", preprocessed_dir);
-        }
-
-        // Load patterns.json
-        let patterns_path = dir.join("patterns.json");
-        if patterns_path.exists() {
-            let json = tokio::fs::read_to_string(&patterns_path)
-                .await
-                .map_err(|e| AppError::Internal(format!("Failed to read patterns.json: {}", e)))?;
-            let patterns_by_gtfs: HashMap<String, Vec<NandiPatternDetails>> =
-                serde_json::from_str(&json).map_err(|e| {
-                    AppError::Internal(format!("Failed to parse patterns.json: {}", e))
-                })?;
-            for (gtfs_id, patterns) in patterns_by_gtfs {
-                loaded_gtfs_ids.insert(gtfs_id.clone());
-                info!(
-                    "Loaded {} patterns for gtfs_id={} from preprocessed files",
-                    patterns.len(),
-                    gtfs_id
-                );
-                all_patterns.extend(patterns);
-            }
-        } else {
-            warn!("patterns.json not found in {}", preprocessed_dir);
-        }
-
-        let missing_feeds: Vec<&String> = manifest
-            .gtfs_feeds
+        let listed: HashSet<String> = manifest.gtfs_feeds.into_iter().collect();
+        let gtfs_ids: HashSet<String> = listed
             .iter()
-            .filter(|f| !loaded_gtfs_ids.contains(*f))
+            .chain(routes.keys())
+            .chain(stops.keys())
+            .chain(patterns.keys())
+            .cloned()
             .collect();
-        if !missing_feeds.is_empty() {
-            return Err(AppError::Internal(format!(
-                "Preprocessed data incomplete: manifest lists feeds not found in data: {:?}",
-                missing_feeds
-            )));
+
+        let mut feeds = PreprocessedFeeds::default();
+        for gtfs_id in gtfs_ids {
+            let rows = (|| {
+                let routes = routes.remove(&gtfs_id).transpose()?.unwrap_or_default();
+                let stops = stops.remove(&gtfs_id).transpose()?.unwrap_or_default();
+                let patterns = patterns.remove(&gtfs_id).transpose()?.unwrap_or_default();
+                for (file, empty) in [
+                    ("routes.json", routes.is_empty()),
+                    ("stops.json", stops.is_empty()),
+                    ("patterns.json", patterns.is_empty()),
+                ] {
+                    if empty && listed.contains(&gtfs_id) {
+                        return Err(format!("{file} has nothing for it"));
+                    }
+                }
+                Ok((routes, stops, patterns))
+            })();
+            match rows {
+                Ok((routes, stops, patterns)) => {
+                    info!(
+                        "Loaded {} routes, {} stops, {} patterns for gtfs_id={} from preprocessed files",
+                        routes.len(),
+                        stops.len(),
+                        patterns.len(),
+                        gtfs_id
+                    );
+                    feeds.routes.extend(routes);
+                    feeds.stops.extend(stops);
+                    feeds.patterns.extend(patterns);
+                    feeds.loaded.insert(gtfs_id);
+                }
+                Err(reason) => {
+                    feeds.unreadable.insert(gtfs_id, reason);
+                }
+            }
         }
 
         info!(
             "Preprocessed data loaded: {} routes, {} stops, {} patterns for {} GTFS feeds (manifest version={})",
-            all_routes.len(),
-            all_stops.len(),
-            all_patterns.len(),
-            loaded_gtfs_ids.len(),
+            feeds.routes.len(),
+            feeds.stops.len(),
+            feeds.patterns.len(),
+            feeds.loaded.len(),
             manifest.version
         );
 
-        Ok((all_routes, all_patterns, all_stops, loaded_gtfs_ids))
+        Ok(feeds)
     }
 
     async fn verify_preprocessed_manifest(
@@ -868,11 +971,7 @@ impl GTFSService {
             )));
         }
 
-        let raw = tokio::fs::read_to_string(&manifest_path)
-            .await
-            .map_err(|e| AppError::Internal(format!("Failed to read metadata.json: {}", e)))?;
-        let manifest: PreprocessedManifest = serde_json::from_str(&raw)
-            .map_err(|e| AppError::Internal(format!("Failed to parse metadata.json: {}", e)))?;
+        let manifest = read_manifest(dir).await?;
 
         if manifest.files.is_empty() {
             return Err(AppError::Internal(
@@ -2548,22 +2647,32 @@ impl GTFSService {
                 "cannot revert to preprocessed data: use_preprocessed_data is false".to_string(),
             ));
         }
-        let (all_routes, all_patterns, all_stops, loaded_ids) = self
+        let feeds = self
             .load_preprocessed_data(&self.config.preprocessed_data_dir)
             .await?;
-        if !loaded_ids.contains(gtfs_id) {
+        if !feeds.loaded.contains(gtfs_id) {
             return Err(AppError::Internal(format!(
-                "{} has no preprocessed data to revert to",
-                gtfs_id
+                "{} has no preprocessed data to revert to{}",
+                gtfs_id,
+                feeds
+                    .unreadable
+                    .get(gtfs_id)
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
             )));
         }
         let belongs = |id: &str| id.split(':').next() == Some(gtfs_id);
-        let routes: Vec<_> = all_routes.into_iter().filter(|r| belongs(&r.id)).collect();
-        let patterns: Vec<_> = all_patterns
+        let routes: Vec<_> = feeds
+            .routes
+            .into_iter()
+            .filter(|r| belongs(&r.id))
+            .collect();
+        let patterns: Vec<_> = feeds
+            .patterns
             .into_iter()
             .filter(|p| belongs(&p.route_id))
             .collect();
-        let stops: Vec<_> = all_stops.into_iter().filter(|s| belongs(&s.id)).collect();
+        let stops: Vec<_> = feeds.stops.into_iter().filter(|s| belongs(&s.id)).collect();
 
         let mut data = base.clone();
         let csv_tiers = self.read_route_service_tiers_csv().await?;
@@ -4845,6 +4954,10 @@ impl GTFSService {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "feed_data_tests.rs"]
+mod feed_data_tests;
 
 #[cfg(test)]
 mod tests {

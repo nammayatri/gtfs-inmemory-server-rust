@@ -3701,7 +3701,10 @@ Values are canonical everywhere the editor keeps or compares them: dates ISO
   A route's first pattern is its longest stop order, the first on a tie, as the
   preprocessor picks it. A **timing profile** is a pattern's offsets from a trip's
   first arrival; a feed's default timing needs none. `stop_sequence` is kept
-  only when it is not 1 to n.
+  only when it is not 1 to n. One past an `i32` (BMTC's start at 2553597249)
+  cannot be kept: that trip's stops are numbered 1 to n, in the feed's order, with
+  the warning `stop_sequence_too_large`, and `compare` takes the two numberings
+  for the same. GIMS reads a preprocessed feed's the same way.
 - **`write`** writes every file back, byte-stable: same model, same bytes.
 - **`compare`** compares two feeds keyed and canonicalised per file (a blank
   `location_type` is 0, `5:30:00` is `05:30:00`); a key given twice is told apart

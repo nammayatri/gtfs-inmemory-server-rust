@@ -1,7 +1,8 @@
 //! Two feeds' files compared row by row, keyed the way each file is keyed,
 //! with every cell read through the [`spec`](super::spec) first - so `5:30:00`
 //! is `05:30:00`, `ff0000` is `FF0000` and `13.0800` is `13.08`, and a column
-//! one side leaves out is the same as a column of empty cells.
+//! one side leaves out is the same as a column of empty cells. A trip whose
+//! stops are numbered past an `i32` is the same as that trip numbered 1 to n.
 //!
 //! This is the round trip's check: a zip imported into the tables and
 //! exported again must compare equal to itself, except where the import said
@@ -79,6 +80,35 @@ fn canon(spec: &FileSpec, field: &str, raw: &str) -> Option<String> {
     }
 }
 
+/// The `stop_sequence` the tables give each row of stop_times.txt whose own they
+/// cannot hold (`model`): its place in its trip. By row; a trip whose numbers all
+/// fit has no entry.
+fn renumbered(t: &RawTable) -> BTreeMap<usize, String> {
+    let sequence = |row| t.cell(row, "stop_sequence").trim().parse::<i64>().ok();
+    let trip = |row| t.cell(row, "trip_id").trim();
+    let mut trips: BTreeMap<&str, Vec<(i64, usize)>> = t
+        .rows
+        .iter()
+        .filter(|row| sequence(row).is_some_and(|n| n > i64::from(i32::MAX)))
+        .map(|row| (trip(row), Vec::new()))
+        .collect();
+    if trips.is_empty() {
+        return BTreeMap::new();
+    }
+    for (i, row) in t.rows.iter().enumerate() {
+        if let Some(stops) = trips.get_mut(trip(row)) {
+            stops.push((sequence(row).unwrap_or(0), i));
+        }
+    }
+    trips
+        .into_values()
+        .flat_map(|mut stops| {
+            stops.sort();
+            (1..).zip(stops).map(|(n, (_, i))| (i, n.to_string()))
+        })
+        .collect()
+}
+
 fn rows_by_key(spec: &FileSpec, t: &RawTable) -> BTreeMap<String, Vec<(String, Option<String>)>> {
     let keys = key_fields(spec);
     let fields: Vec<&str> = t
@@ -91,10 +121,19 @@ fn rows_by_key(spec: &FileSpec, t: &RawTable) -> BTreeMap<String, Vec<(String, O
     // two rows under one key (a trip giving two stops one stop_sequence) are
     // told apart by the order the file has them in
     let mut seen: BTreeMap<String, usize> = BTreeMap::new();
-    for row in &t.rows {
+    let renumbered = if spec.name == "stop_times.txt" {
+        renumbered(t)
+    } else {
+        BTreeMap::new()
+    };
+    for (i, row) in t.rows.iter().enumerate() {
+        let cell = |f: &str| match renumbered.get(&i) {
+            Some(n) if f == "stop_sequence" => n,
+            _ => t.cell(row, f),
+        };
         let mut cells: Vec<(String, Option<String>)> = fields
             .iter()
-            .map(|f| (f.to_string(), canon(spec, f, t.cell(row, f))))
+            .map(|f| (f.to_string(), canon(spec, f, cell(f))))
             .collect();
         if spec.name == "stops.txt" && !fields.contains(&"location_type") {
             cells.push(("location_type".into(), canon(spec, "location_type", "")));
@@ -115,7 +154,7 @@ fn rows_by_key(spec: &FileSpec, t: &RawTable) -> BTreeMap<String, Vec<(String, O
             natural_key(spec, &values)
         } else {
             keys.iter()
-                .map(|k| canon(spec, k, t.cell(row, k)).unwrap_or_default())
+                .map(|k| canon(spec, k, cell(k)).unwrap_or_default())
                 .collect::<Vec<_>>()
                 .join("\u{1f}")
         };

@@ -1,3 +1,4 @@
+use crate::tools::stop_sequence;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::{HashMap, HashSet};
@@ -591,7 +592,11 @@ pub struct NandiStop {
     pub arrival_time: Option<i32>,
     #[serde(rename = "departureTime", default)]
     pub departure_time: Option<i32>,
-    #[serde(rename = "stopSequence", default)]
+    #[serde(
+        rename = "stopSequence",
+        default,
+        deserialize_with = "stop_sequence::deserialize"
+    )]
     pub stop_sequence: Option<i32>,
     /// GTFS platform_code for this stop (verbatim from the preprocessor's
     /// patterns.json / stops.txt). Absent in OTP responses and in older
@@ -642,8 +647,17 @@ pub struct NandiPatternDetails {
     pub desc: Option<String>,
     #[serde(rename = "routeId")]
     pub route_id: String,
+    #[serde(deserialize_with = "deserialize_pattern_stops")]
     pub stops: Vec<NandiStop>,
     pub trips: Vec<NandiTrip>,
+}
+
+fn deserialize_pattern_stops<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<NandiStop>, D::Error> {
+    let mut stops = Vec::<NandiStop>::deserialize(deserializer)?;
+    stop_sequence::number_stops(&mut stops, |s| &mut s.stop_sequence);
+    Ok(stops)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
