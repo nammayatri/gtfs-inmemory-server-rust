@@ -1,5 +1,5 @@
 use chrono::{Duration, Utc};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -11,6 +11,7 @@ use crate::graphql::{
 use crate::services::gtfs_db_source::DbTrip;
 use crate::services::gtfs_service::GTFSService;
 use crate::tools::error::{AppError, AppResult};
+use crate::tools::stop_sequence;
 
 /// One stop's schedule within a preprocessed trip shard
 /// (trip_stoptimes/<gtfs_id>.json). Mirrors the preprocessor's output.
@@ -28,7 +29,8 @@ struct ShardStop {
     arrival_time: Option<i32>,
     #[serde(rename = "departureTime")]
     departure_time: Option<i32>,
-    sequence: i32,
+    #[serde(default, deserialize_with = "stop_sequence::deserialize")]
+    sequence: Option<i32>,
 }
 
 #[derive(serde::Deserialize)]
@@ -39,6 +41,34 @@ struct ShardTrip {
     route_id: String,
     direction: Option<i32>,
     stops: Vec<ShardStop>,
+}
+
+/// A shard is `{ trip_id -> ShardTrip }`. Each trip is left unparsed until it is
+/// asked for, so one unreadable trip is only ever that trip's problem.
+type Shard<'a> = HashMap<String, &'a serde_json::value::RawValue>;
+
+fn parse_shard_trip(trip: &serde_json::value::RawValue) -> serde_json::Result<ShardTrip> {
+    let mut trip: ShardTrip = serde_json::from_str(trip.get())?;
+    stop_sequence::number_stops(&mut trip.stops, |s| &mut s.sequence);
+    Ok(trip)
+}
+
+/// Whether `/trip` could serve every trip of a shard; what is wrong if not. For
+/// the image build: at runtime an unreadable trip is just a 404.
+pub(crate) fn check_shard(shard: &[u8]) -> Result<(), String> {
+    let trips: Shard = serde_json::from_slice(shard).map_err(|e| e.to_string())?;
+    let unreadable: BTreeMap<&String, String> = trips
+        .iter()
+        .filter_map(|(id, trip)| Some((id, parse_shard_trip(trip).err()?.to_string())))
+        .collect();
+    match unreadable.first_key_value() {
+        None => Ok(()),
+        Some((id, e)) => Err(format!(
+            "{} of {} trips are unreadable, the first being {id}: {e}",
+            unreadable.len(),
+            trips.len()
+        )),
+    }
 }
 
 pub struct TripService {
@@ -184,10 +214,9 @@ impl TripService {
                 e
             ))
         })?;
-        // Shard is a JSON object: { trip_id -> ShardTrip }. Deserialize the
-        // whole feed's trips, then pick the one we need. The shard is per-feed
-        // so this is bounded by one feed's size, not the global dataset.
-        let trips: HashMap<String, ShardTrip> = serde_json::from_slice(&bytes).map_err(|e| {
+        // The shard is per-feed, so this is bounded by one feed's size, not the
+        // global dataset; only the trip asked for is parsed.
+        let trips: Shard = serde_json::from_slice(&bytes).map_err(|e| {
             AppError::Internal(format!(
                 "Failed to parse trip shard {}: {}",
                 path.display(),
@@ -196,18 +225,26 @@ impl TripService {
         })?;
 
         let trip = match trips.get(trip_id) {
-            Some(t) => t,
+            Some(t) => parse_shard_trip(t).map_err(|e| {
+                AppError::Internal(format!(
+                    "Failed to parse trip {} of shard {}: {}",
+                    trip_id,
+                    path.display(),
+                    e
+                ))
+            })?,
             None => return Ok(None),
         };
 
         let stops: Vec<TripStopResponse> = trip
             .stops
             .iter()
-            .map(|s| TripStopResponse {
+            .zip(1..)
+            .map(|(s, n)| TripStopResponse {
                 stop_id: s.stop_id.clone(),
                 stop_code: s.stop_code.clone(),
                 stop_name: s.stop_name.clone(),
-                sequence: s.sequence,
+                sequence: s.sequence.unwrap_or(n),
                 lat: s.lat,
                 lon: s.lon,
             })
@@ -215,11 +252,12 @@ impl TripService {
         let schedule: Vec<TripScheduleResponse> = trip
             .stops
             .iter()
-            .map(|s| TripScheduleResponse {
+            .zip(1..)
+            .map(|(s, n)| TripScheduleResponse {
                 stop_code: s.stop_code.clone(),
                 arrival_time: s.arrival_time,
                 departure_time: s.departure_time,
-                sequence: s.sequence,
+                sequence: s.sequence.unwrap_or(n),
             })
             .collect();
 

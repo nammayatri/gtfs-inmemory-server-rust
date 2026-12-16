@@ -647,6 +647,7 @@ pub fn validate(m: &FeedModel, today: &str) -> Vec<Finding> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gtfs::compare::compare;
     use crate::gtfs::model::{BuildOptions, FeedModel};
     use crate::gtfs::read::{RawFeed, RawTable};
 
@@ -703,6 +704,42 @@ mod tests {
     fn a_sound_feed_has_nothing_to_report() {
         let m = feed(OK);
         assert_eq!(codes(&validate(&m, "2026-09-24")), Vec::<String>::new());
+    }
+
+    /// BMTC's numbers, which run on from one trip to the next: no integer column
+    /// holds them, and kept they would make every trip a pattern of its own.
+    #[test]
+    fn stops_numbered_past_i32_are_kept_as_1_to_n() {
+        let mut files = OK.to_vec();
+        files[3] = ("trips.txt", "route_id,service_id,trip_id\nR,WK,T\nR,WK,U");
+        files[4] = (
+            "stop_times.txt",
+            "trip_id,arrival_time,departure_time,stop_id,stop_sequence\nT,06:05:00,06:05:00,P2,2553804833\nT,06:00:00,06:00:00,P1,2553804832\nU,07:00:00,07:00:00,P1,2554906790\nU,07:05:00,07:05:00,P2,2554906791",
+        );
+        let mut raw = RawFeed::default();
+        for (name, text) in &files {
+            raw.files.insert(name.to_string(), table(text));
+        }
+
+        let (m, found) = FeedModel::from_raw(&raw, "t", BuildOptions::default());
+
+        assert_eq!(m.patterns.len(), 1);
+        assert_eq!(m.patterns[0].stop_ids(), vec!["P1", "P2"]);
+        assert!(m.patterns[0]
+            .stops
+            .iter()
+            .all(|s| !s.values.contains_key("stop_sequence")));
+        assert_eq!(codes(&found), vec!["W:stop_sequence_too_large"]);
+        // and the import's own check, that it kept the feed, agrees...
+        let mut back = crate::gtfs::write::to_raw(&m);
+        assert_eq!(compare(&raw, &back, &m.dropped), vec![]);
+        // ...while still telling two stops that changed places
+        let times = back.files.get_mut("stop_times.txt").unwrap();
+        let at = times.header.iter().position(|h| h == "stop_id").unwrap();
+        let (first, second) = (times.rows[0][at].clone(), times.rows[1][at].clone());
+        times.rows[0][at] = second;
+        times.rows[1][at] = first;
+        assert!(!compare(&raw, &back, &m.dropped).is_empty());
     }
 
     #[test]

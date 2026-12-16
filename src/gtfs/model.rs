@@ -975,6 +975,7 @@ impl FeedModel {
         }
         let mut per_route: BTreeMap<String, RoutePatterns> = BTreeMap::new();
         let mut repeated_seq: Vec<(String, i64, usize)> = Vec::new();
+        let mut large_seq: Vec<(String, i64, usize)> = Vec::new();
         let mut short_trips: Vec<String> = Vec::new();
         let mut dropped_trips: Vec<String> = Vec::new();
         let mut backwards_trips: Vec<(String, usize)> = Vec::new();
@@ -1047,8 +1048,15 @@ impl FeedModel {
                 // has it, for ops to fix through a draft
                 backwards_trips.push((trip.trip_id.clone(), list[0].line));
             }
-            // the stop sequence is kept only when it is not simply 1 to n
-            let plain = list.iter().enumerate().all(|(i, c)| c.seq == i as i64 + 1);
+            // the stop sequence is kept only when it is not simply 1 to n, and
+            // when the tables can hold it: what it says is the order, which the
+            // list is already in
+            let large = list.iter().find(|c| c.seq > i64::from(i32::MAX));
+            if let Some(c) = large {
+                large_seq.push((trip.trip_id.clone(), c.seq, c.line));
+            }
+            let plain =
+                large.is_some() || list.iter().enumerate().all(|(i, c)| c.seq == i as i64 + 1);
             let stops: Vec<PatternStop> = list
                 .iter()
                 .map(|c| {
@@ -1111,6 +1119,19 @@ impl FeedModel {
                     format!(
                         "{} trips give two stops one stop_sequence (the first: trip {trip}, {seq}); kept in the order the file has them",
                         repeated_seq.len()
+                    ),
+                )
+                .at("stop_times.txt", Some(*line), Some("stop_sequence")),
+            );
+        }
+        if let Some((trip, seq, line)) = large_seq.first() {
+            findings.push(
+                Finding::warning(
+                    "stop_sequence_too_large",
+                    format!(
+                        "{} trips have a stop_sequence past {} (the first: trip {trip}, {seq}); their stops are kept in order, numbered 1 to n",
+                        large_seq.len(),
+                        i32::MAX
                     ),
                 )
                 .at("stop_times.txt", Some(*line), Some("stop_sequence")),
