@@ -109,6 +109,7 @@ use crate::services::operator::QueryBody;
         routes::update_waybill_details,
         routes::update_waybill_tablet,
         routes::get_waybills,
+        routes::get_trips_starting,
         routes::upsert_station_eta,
         routes::upsert_vehicles,
         routes::query_vehicles,
