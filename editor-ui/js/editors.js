@@ -248,7 +248,7 @@ export async function editStop(stop) {
       h("label.field.inline", { for: "stop-unserviceable" },
         f.unserviceable,
         h("span", "Out of use for now"),
-        h("span.hint", "The stop stays in the feed and in the app, and no bus calls there until this is cleared, so journeys are routed around it. Its times come back exactly as they were.")),
+        h("span.hint", "No bus calls there and the app does not show it, in search or on its routes, until this is cleared. Journeys are routed around it. Its times come back exactly as they were.")),
       h("label.field.inline", { for: "stop-is-depot" },
         f.is_depot,
         h("span", "This stop is a depot"),

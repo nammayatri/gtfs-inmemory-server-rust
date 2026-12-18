@@ -335,6 +335,7 @@ fn write_preprocessed(dir: &Path) {
             cluster_id: None,
             description: None,
             geofence: None,
+            unserviceable: None,
         }],
     )]);
     let patterns: HashMap<&str, Vec<NandiPatternDetails>> = HashMap::from([(

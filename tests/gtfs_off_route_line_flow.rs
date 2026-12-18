@@ -188,6 +188,7 @@ fn write_preprocessed(dir: &Path) {
         cluster_id: None,
         description: None,
         geofence: None,
+        unserviceable: None,
     };
     let pattern = NandiPatternDetails {
         id: format!("{OTHER}:X:0"),
