@@ -230,7 +230,7 @@ export async function showDiversions() {
 export async function showUnserviceableStops() {
   clear(page(), h("div.page-inner",
     h("div.page-head", h("div.title-block", h("h1", "Stops out of use"),
-      h("p.hint", "Stops that stay in the feed and in the app while no bus calls there. Journeys are routed around them until they are back in use."))),
+      h("p.hint", "Stops no bus calls at and the app does not show until they are back in use. Journeys are routed around them."))),
     h("p.empty", "Loading…")));
   let res;
   try {

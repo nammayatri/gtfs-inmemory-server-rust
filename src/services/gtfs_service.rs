@@ -1766,6 +1766,7 @@ impl GTFSService {
                 platform_code: stop.platform_code.clone(),
                 description: stop.description.clone(),
                 geofence: stop.geofence.clone(),
+                unserviceable: stop.unserviceable,
             };
             if stop.cluster.is_some() {
                 let cluster_stop_res = GTFSStop {
@@ -1784,6 +1785,7 @@ impl GTFSService {
                     platform_code: stop.platform_code.clone(),
                     description: stop.description.clone(),
                     geofence: stop.geofence.clone(),
+                    unserviceable: stop.unserviceable,
                 };
                 stop_data
                     .stops
@@ -1975,6 +1977,9 @@ impl GTFSService {
 
             let route_data = route_data_by_gtfs.entry(gtfs_id.to_string()).or_default();
             let mut visited_mapping: HashSet<String> = HashSet::new();
+            // The stage whose first stop is out of use, until a stop in use
+            // takes its place as the stage's first (section 21).
+            let mut stage_to_open: Option<i32> = None;
 
             for (seq, stop) in longest_pattern.stops.iter().enumerate() {
                 let stop_geojson = stop_geojsons_by_gtfs
@@ -2012,7 +2017,7 @@ impl GTFSService {
                             .map(Arc::from)
                     });
 
-                let (stage_number, is_stage_stop) =
+                let (stage_number, mut is_stage_stop) =
                     if stop.stage_number.is_some() || stop.is_stage_stop.is_some() {
                         (stop.stage_number, stop.is_stage_stop)
                     } else {
@@ -2021,6 +2026,15 @@ impl GTFSService {
                             .map(|h| parse_headsign_stage(h, fare_stage_feed))
                             .unwrap_or((None, None))
                     };
+                if stop.unserviceable == Some(true) {
+                    if is_stage_stop == Some(true) {
+                        stage_to_open = stage_number;
+                    }
+                } else if let Some(stage) = stage_to_open.take() {
+                    if stage_number == Some(stage) {
+                        is_stage_stop = Some(true);
+                    }
+                }
 
                 let mapping = Arc::new(RouteStopMapping {
                     estimated_travel_time_from_previous_stop: None,
@@ -2227,6 +2241,8 @@ impl GTFSService {
 
     /// Pre-compute unique stops list per GTFS feed with regional names populated.
     /// This avoids cloning and enriching on every /stops API request.
+    /// A stop out of use is inactive (docs/gtfs-editor.md section 21), so it is
+    /// not among them, and neither is a station with no platform in use.
     fn pre_compute_stops(
         route_data_by_gtfs: &HashMap<String, GTFSRouteData>,
         stop_regional_names_by_gtfs: &HashMap<String, HashMap<String, StopRegionalNameRecord>>,
@@ -2236,8 +2252,8 @@ impl GTFSService {
         for (gtfs_id, route_data) in route_data_by_gtfs {
             let regional_names = stop_regional_names_by_gtfs.get(gtfs_id);
             let mut stops = Vec::with_capacity(route_data.by_stop.len());
-            for indices in route_data.by_stop.values() {
-                if let Some(&i) = indices.first() {
+            for stop_code in route_data.by_stop.keys() {
+                if let Some(&i) = route_data.stop_calls(stop_code).first() {
                     if let Some(mapping) = route_data.mappings.get(i) {
                         let regional_record =
                             regional_names.and_then(|names| names.get(&*mapping.stop_code));
@@ -2267,7 +2283,7 @@ impl GTFSService {
             // already use for a stop that belongs to no route.
             if let Some(stop_data) = stops_by_gtfs.get(gtfs_id) {
                 for stop in stop_data.stops.values() {
-                    if stop.location_type != "1" {
+                    if stop.location_type != "1" || stop.out_of_use() {
                         continue;
                     }
                     let regional = regional_names.and_then(|names| names.get(stop.code.as_str()));
@@ -3421,7 +3437,9 @@ impl GTFSService {
         let route_code = clean_identifier(route_code);
 
         if let Some(route_data) = data.route_data_by_gtfs.get(&gtfs_id) {
-            if let Some(indices) = route_data.by_route.get(&route_code) {
+            let indices = route_data.route_calls(&route_code);
+            if !indices.is_empty() {
+                let indices = &indices;
                 let mut mappings = Vec::new();
                 let mut found_direction_match = false;
 
@@ -3509,9 +3527,7 @@ impl GTFSService {
             }
             let indices: Vec<usize> = codes
                 .iter()
-                .filter_map(|c| route_data.by_stop.get(c.as_str()))
-                .flatten()
-                .copied()
+                .flat_map(|c| route_data.stop_calls(c))
                 .collect();
             if !indices.is_empty() {
                 let indices = &indices;
@@ -3820,29 +3836,23 @@ impl GTFSService {
         // we look as far downstream as possible on that route.
         let mut src_seq_by_route: HashMap<Arc<str>, i32> = HashMap::new();
         for sib in &sibling_codes {
-            if let Some(idxs) = route_data.by_stop.get(sib) {
-                for &i in idxs {
-                    if let Some(m) = route_data.mappings.get(i) {
-                        src_seq_by_route
-                            .entry(m.route_code.clone())
-                            .and_modify(|existing| {
-                                if m.sequence_num < *existing {
-                                    *existing = m.sequence_num;
-                                }
-                            })
-                            .or_insert(m.sequence_num);
-                    }
+            for i in route_data.stop_calls(sib) {
+                if let Some(m) = route_data.mappings.get(i) {
+                    src_seq_by_route
+                        .entry(m.route_code.clone())
+                        .and_modify(|existing| {
+                            if m.sequence_num < *existing {
+                                *existing = m.sequence_num;
+                            }
+                        })
+                        .or_insert(m.sequence_num);
                 }
             }
         }
 
         let mut rep_by_key: HashMap<String, String> = HashMap::new();
         for (route_code, src_seq) in &src_seq_by_route {
-            let idxs = match route_data.by_route.get(route_code.as_ref()) {
-                Some(v) => v,
-                None => continue,
-            };
-            for &i in idxs {
+            for i in route_data.route_calls(route_code) {
                 let m = match route_data.mappings.get(i) {
                     Some(m) => m,
                     None => continue,
@@ -4020,18 +4030,16 @@ impl GTFSService {
         // possible maximises what is reachable downstream.
         let mut src_by_route: HashMap<Arc<str>, (Arc<str>, i32)> = HashMap::new();
         for sib in src_siblings {
-            if let Some(idxs) = route_data.by_stop.get(sib) {
-                for &i in idxs {
-                    if let Some(m) = route_data.mappings.get(i) {
-                        src_by_route
-                            .entry(m.route_code.clone())
-                            .and_modify(|existing| {
-                                if m.sequence_num < existing.1 {
-                                    *existing = (m.stop_code.clone(), m.sequence_num);
-                                }
-                            })
-                            .or_insert((m.stop_code.clone(), m.sequence_num));
-                    }
+            for i in route_data.stop_calls(sib) {
+                if let Some(m) = route_data.mappings.get(i) {
+                    src_by_route
+                        .entry(m.route_code.clone())
+                        .and_modify(|existing| {
+                            if m.sequence_num < existing.1 {
+                                *existing = (m.stop_code.clone(), m.sequence_num);
+                            }
+                        })
+                        .or_insert((m.stop_code.clone(), m.sequence_num));
                 }
             }
         }
@@ -4044,11 +4052,7 @@ impl GTFSService {
         // earliest qualifying alighting point downstream of boarding.
         let mut best_by_route: HashMap<Arc<str>, ClusterRouteConnection> = HashMap::new();
         for sib in dst_siblings {
-            let idxs = match route_data.by_stop.get(sib) {
-                Some(v) => v,
-                None => continue,
-            };
-            for &i in idxs {
+            for i in route_data.stop_calls(sib) {
                 let m = match route_data.mappings.get(i) {
                     Some(m) => m,
                     None => continue,
@@ -4211,11 +4215,9 @@ impl GTFSService {
         {
             for route_code in route_codes {
                 let clean_route_code = clean_identifier(&route_code);
-                if let Some(indices) = route_data.by_route.get(clean_route_code.as_str()) {
-                    for &i in indices {
-                        if let Some(mapping) = route_data.mappings.get(i) {
-                            found_mappings.push(mapping.clone());
-                        }
+                for i in route_data.route_calls(&clean_route_code) {
+                    if let Some(mapping) = route_data.mappings.get(i) {
+                        found_mappings.push(mapping.clone());
                     }
                 }
             }
@@ -4255,12 +4257,10 @@ impl GTFSService {
                     None => Self::resolve_stop_codes(&data, &clean_gtfs_id, &clean_stop_code),
                 };
                 for code in codes {
-                    if let Some(indices) = route_data.by_stop.get(code.as_str()) {
-                        for &i in indices {
-                            if seen.insert(i) {
-                                if let Some(mapping) = route_data.mappings.get(i) {
-                                    found_mappings.push(mapping.clone());
-                                }
+                    for i in route_data.stop_calls(&code) {
+                        if seen.insert(i) {
+                            if let Some(mapping) = route_data.mappings.get(i) {
+                                found_mappings.push(mapping.clone());
                             }
                         }
                     }
@@ -4695,7 +4695,8 @@ impl GTFSService {
     /// endpoint can serve bytes directly without lock contention or cloning.
     async fn update_cached_data_bytes(&self) {
         let data = self.data.load_full();
-        // a dump is a list: inactive routes are left out of it
+        // a dump is a list: inactive routes are left out of it, and the
+        // mappings of stops out of use
         let route_data_by_gtfs = data
             .route_data_by_gtfs
             .iter()
@@ -4711,12 +4712,7 @@ impl GTFSService {
                             .collect()
                     })
                     .unwrap_or_default();
-                let listed = if inactive.is_empty() {
-                    route_data.clone()
-                } else {
-                    route_data.without_routes(&inactive)
-                };
-                (gtfs_id.clone(), listed)
+                (gtfs_id.clone(), route_data.listed(&inactive))
             })
             .collect();
         let response = CachedDataResponse {
@@ -5237,6 +5233,7 @@ mod tests {
             cluster_id: None,
             description: None,
             geofence: None,
+            unserviceable: None,
         }
     }
 
@@ -5670,11 +5667,9 @@ mod tests {
     // ------------------------------------------------- off the route's line
 
     #[test]
-    fn the_stops_list_keeps_out_of_use_but_not_one_routes_line() {
-        let mut far = (*mapping("R", "far", 1)).clone();
-        far.unserviceable = Some(true);
+    fn the_stops_list_says_nothing_of_one_routes_line() {
         let mut rd = GTFSRouteData::default();
-        rd.mappings.push(Arc::new(far));
+        rd.mappings.push(mapping("R", "far", 1));
         rd.by_route.insert("R".into(), vec![0]);
         rd.by_stop.insert("far".into(), vec![0]);
         let off: off_route_line::OffLineSet =
@@ -5692,10 +5687,43 @@ mod tests {
         let listed = GTFSService::pre_compute_stops(&rd, &HashMap::new(), &HashMap::new());
         let far = &listed["g"][0];
         assert_eq!(far.off_route_line, None, "the stop-wide list does not");
-        assert_eq!(far.unserviceable, Some(true), "a closure is the stop's own");
         let json = serde_json::to_value(&**far).unwrap();
         assert!(json.get("offRouteLine").is_none(), "{json}");
-        assert_eq!(json["unserviceable"], true);
+    }
+
+    #[test]
+    fn the_stops_list_leaves_out_a_stop_out_of_use() {
+        let closed = |stop_code: &str| {
+            let mut m = (*mapping("R", stop_code, 1)).clone();
+            m.unserviceable = Some(true);
+            Arc::new(m)
+        };
+        let mut rd = GTFSRouteData::default();
+        // two records share the code "shared", and one of them is in use
+        rd.mappings = vec![
+            mapping("R", "open", 1),
+            closed("closed"),
+            closed("shared"),
+            mapping("Q", "shared", 1),
+        ];
+        rd.by_stop.insert("open".into(), vec![0]);
+        rd.by_stop.insert("closed".into(), vec![1]);
+        rd.by_stop.insert("shared".into(), vec![2, 3]);
+        let rd: HashMap<String, GTFSRouteData> = [("g".to_string(), rd)].into_iter().collect();
+
+        let mut stops = GTFSStopData::default();
+        let mut shut = station("g", "shut");
+        shut.unserviceable = Some(true);
+        for s in [station("g", "stn"), shut] {
+            stops.stops.insert(s.code.clone(), s);
+        }
+        let stops = [("g".to_string(), stops)].into_iter().collect();
+
+        let listed = GTFSService::pre_compute_stops(&rd, &HashMap::new(), &stops);
+        let mut codes: Vec<&str> = listed["g"].iter().map(|s| &*s.stop_code).collect();
+        codes.sort();
+        assert_eq!(codes, vec!["open", "shared", "stn"]);
+        assert!(listed["g"].iter().all(|s| s.unserviceable.is_none()));
     }
 
     #[test]

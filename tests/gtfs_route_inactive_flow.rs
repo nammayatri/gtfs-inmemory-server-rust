@@ -11,6 +11,14 @@
 //! - making it active again lists it on the next reload, and moves the feed's
 //!   version.
 //!
+//! And a stop out of use (section 21), which is an inactive stop: in no
+//! route-stop mapping, by route or by stop, nor in what is read from them (the
+//! routes between two stops, the destinations, the mappings of `/cached-data`),
+//! nor in the stops list (`/stops`, and its search); `/stop` still answers,
+//! marked; a station's children and the alternates are as they were; and it is
+//! back in its place when it is in use again. A station goes from the stops list
+//! with the last of its platforms.
+//!
 //! Runs only when `EDITOR_TEST_DATABASE_URL` is set, and refuses any host that is
 //! not local. Uses its own feeds and preprocessed data in a temp dir, and removes
 //! its rows afterwards; never touches chennai_bus.
@@ -99,6 +107,18 @@ fn seed() -> Vec<String> {
          ('{FEED}', 'R2', 1, 1, 'S2', 'NEW STOP'), ('{FEED}', 'R2', 1, 2, 'S3', 'NEW STOP'), \
          ('{FEED}', 'R2', 1, 3, 'S4', 'NEW STOP')"
     ));
+    // R1's fare stages: ONE begins stage 1, TWO begins stage 2, THREE is in it
+    for (stop, headsign) in [
+        ("S1", "{'fareStageNumber': '1', 'isStageStop': true}"),
+        ("S2", "{'fareStageNumber': '2', 'isStageStop': true}"),
+        ("S3", "2"),
+    ] {
+        s.push(format!(
+            "UPDATE gtfs_route_stop SET stop_headsign = '{}' \
+              WHERE gtfs_id = '{FEED}' AND route_id = 'R1' AND stop_id = '{stop}'",
+            headsign.replace('\'', "''")
+        ));
+    }
     s.push(format!(
         "INSERT INTO gtfs_service (gtfs_id, service_id, monday, tuesday, wednesday, thursday, friday, saturday, sunday) \
          VALUES ('{FEED}', 'WK', true, true, true, true, true, true, true)"
@@ -170,6 +190,7 @@ fn write_preprocessed(dir: &Path) {
         cluster_id: None,
         description: None,
         geofence: None,
+        unserviceable: None,
     };
     let pattern = NandiPatternDetails {
         id: format!("{OTHER}:X:0"),
@@ -471,6 +492,201 @@ async fn an_inactive_route_answers_by_its_id_and_is_in_no_list() {
     assert_eq!(route_codes(&at_stop), set(&["R2"]), "{at_stop}");
     let (_, after) = get(format!("/version/{FEED}")).await;
     assert_ne!(before, after);
+
+    // ---- a stop out of use: C2, R1's second stop and R2's first
+    let in_use = |on: bool| {
+        vec![
+            format!(
+                "UPDATE gtfs_stop SET unserviceable = {} WHERE gtfs_id = '{FEED}' AND stop_id = 'S2'",
+                !on
+            ),
+            format!("UPDATE gtfs_feed SET version = version + 1 WHERE gtfs_id = '{FEED}'"),
+        ]
+    };
+    // (stopCode, sequenceNum) of a mapping answer, in its order
+    let calls = |v: &Value| -> Vec<(String, i64)> {
+        v.as_array()
+            .unwrap_or_else(|| panic!("not a list: {v}"))
+            .iter()
+            .map(|m| {
+                (
+                    m["stopCode"].as_str().unwrap().to_string(),
+                    m["sequenceNum"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let at = |code: &str, seq: i64| (code.to_string(), seq);
+    let (_, whole) = get(format!("/route-stop-mapping/{FEED}/route/R1")).await;
+    assert_eq!(calls(&whole), vec![at("C1", 1), at("C2", 2), at("C3", 3)]);
+    let stage = |m: &Value| (m["stageNumber"].clone(), m["isStageStop"].clone());
+    assert_eq!(stage(&whole[1]), (json!(2), json!(true)), "{whole}");
+    assert_eq!(stage(&whole[2]), (json!(2), json!(false)), "{whole}");
+    let (_, joined) = get(format!("/cluster/{FEED}/routes/C2/C3")).await;
+    assert_eq!(route_codes(&joined), set(&["R1", "R2"]), "{joined}");
+
+    exec(&pool, &in_use(false)).await;
+    state.gtfs_service.reload_db_feed(FEED).await.unwrap();
+
+    let (s, by_route) = get(format!("/route-stop-mapping/{FEED}/route/R1")).await;
+    assert_eq!(s, 200, "{by_route}");
+    assert_eq!(
+        calls(&by_route),
+        vec![at("C1", 1), at("C3", 3)],
+        "left out, and the others keep the sequence they had"
+    );
+    assert_eq!(
+        stage(&by_route[1]),
+        (json!(2), json!(true)),
+        "stage 2 begins at its first stop in use: {by_route}"
+    );
+    let (s, by_routes) = post(
+        "/getAllRouteStopMappingsByRouteCodes",
+        json!({"gtfsId": FEED, "routeCodes": ["R1", "R2"]}),
+    )
+    .await;
+    assert_eq!(s, 200, "{by_routes}");
+    assert_eq!(
+        calls(&by_routes),
+        vec![at("C1", 1), at("C3", 3), at("C3", 2), at("C4", 3)]
+    );
+    let (s, at_stop) = get(format!("/route-stop-mapping/{FEED}/stop/C2")).await;
+    assert_eq!(s, 404, "no bus calls there: {at_stop}");
+    let (s, by_stops) = post(
+        "/getAllRouteStopMappingsByStopCodes",
+        json!({"gtfsId": FEED, "stopCodes": ["C2", "C4"]}),
+    )
+    .await;
+    assert_eq!(s, 200, "{by_stops}");
+    assert_eq!(calls(&by_stops), vec![at("C4", 3)]);
+    let (s, joined) = get(format!("/cluster/{FEED}/routes/C2/C3")).await;
+    assert_eq!((s, &joined), (200, &json!([])), "nobody boards there");
+    let (s, joined) = get(format!("/cluster/{FEED}/routes/C1/C3")).await;
+    assert_eq!(s, 200, "{joined}");
+    assert_eq!(route_codes(&joined), set(&["R1"]), "R1 still runs past it");
+    let (s, reachable) = get(format!("/cluster/{FEED}/destinations/C1")).await;
+    assert_eq!((s, &reachable), (200, &json!(["C3"])));
+    let (_, dump) = get("/cached-data".to_string()).await;
+    let route_data = &dump["route_data_by_gtfs"][FEED];
+    assert!(route_data["by_stop"].get("C2").is_none(), "{route_data}");
+    assert!(
+        calls(&route_data["mappings"])
+            .iter()
+            .all(|(code, _)| code != "C2"),
+        "{route_data}"
+    );
+    // nor in the stops list, which the rider app's stops are read from
+    let listed = |v: &Value| -> BTreeSet<String> {
+        v.as_array()
+            .unwrap_or_else(|| panic!("not a list: {v}"))
+            .iter()
+            .map(|s| s["stopCode"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let (_, stops) = get(format!("/stops/{FEED}")).await;
+    assert_eq!(listed(&stops), set(&["C1", "C3", "C4"]), "{stops}");
+    let (s, found) = get(format!("/stops/{FEED}/fuzzy/TWO")).await;
+    assert_eq!((s, &found), (200, &json!([])), "search does not offer it");
+    // the stop itself still answers by its code, and says so
+    let dumped = &dump["stops_by_gtfs"][FEED]["stops"];
+    assert_eq!(dumped["C2"]["unserviceable"], json!(true), "{dumped}");
+    let (s, stop) = get(format!("/stop/{FEED}/C2")).await;
+    assert_eq!((s, &stop["unserviceable"]), (200, &json!(true)), "{stop}");
+    let (s, by_ids) = post(
+        "/getAllStopsByIds",
+        json!({"gtfsId": FEED, "stopIds": ["C1", "C2"]}),
+    )
+    .await;
+    assert_eq!(s, 200, "{by_ids}");
+    assert!(by_ids[0].get("unserviceable").is_none(), "{by_ids}");
+    assert_eq!(by_ids[1]["unserviceable"], json!(true), "{by_ids}");
+
+    exec(&pool, &in_use(true)).await;
+    state.gtfs_service.reload_db_feed(FEED).await.unwrap();
+    let (_, again) = get(format!("/route-stop-mapping/{FEED}/route/R1")).await;
+    assert_eq!(again, whole, "back as it was");
+    let (_, stops) = get(format!("/stops/{FEED}")).await;
+    assert_eq!(listed(&stops), set(&["C1", "C2", "C3", "C4"]), "{stops}");
+
+    // ---- a station AS of platforms A1 and A2, and A3 of the same name outside
+    // it: AS stays listed while one of its platforms is in use, and no longer
+    let bump = format!("UPDATE gtfs_feed SET version = version + 1 WHERE gtfs_id = '{FEED}'");
+    exec(
+        &pool,
+        &[
+            format!(
+                "INSERT INTO gtfs_stop (gtfs_id, stop_id, name, lat, lon, location_type, parent_station) VALUES \
+                 ('{FEED}', 'AS', 'ALT STATION', 13.10, 80.2, 1, NULL), \
+                 ('{FEED}', 'A1', 'ALT', 13.10, 80.2, 0, 'AS'), ('{FEED}', 'A2', 'ALT', 13.11, 80.2, 0, 'AS'), \
+                 ('{FEED}', 'A3', 'ALT', 13.12, 80.2, 0, NULL), ('{FEED}', 'A4', 'END', 13.13, 80.2, 0, NULL)"
+            ),
+            format!(
+                "INSERT INTO gtfs_route (gtfs_id, route_id, short_name, long_name, route_type) \
+                 VALUES ('{FEED}', 'R3', 'RED', 'ALT To END', 3)"
+            ),
+            format!(
+                "INSERT INTO gtfs_route_stop (gtfs_id, route_id, pattern_key, sequence, stop_id, stop_type) VALUES \
+                 ('{FEED}', 'R3', 1, 1, 'A1', 'NEW STOP'), ('{FEED}', 'R3', 1, 2, 'A2', 'NEW STOP'), \
+                 ('{FEED}', 'R3', 1, 3, 'A3', 'NEW STOP'), ('{FEED}', 'R3', 1, 4, 'A4', 'NEW STOP')"
+            ),
+            format!(
+                "INSERT INTO gtfs_trip (gtfs_id, trip_id, route_id, pattern_key, profile_key, service_id, \
+                                        direction_id, ref_s, sort_key, source) \
+                 VALUES ('{FEED}', 'T-RED', 'R3', 1, NULL, 'WK', 0, 28800, 3, 'import')"
+            ),
+            bump.clone(),
+        ],
+    )
+    .await;
+    state.gtfs_service.reload_db_feed(FEED).await.unwrap();
+    let others = ["C1", "C2", "C3", "C4", "A3", "A4"];
+    let with = |more: &[&str]| set(&[&others[..], more].concat());
+    let (_, stops) = get(format!("/stops/{FEED}")).await;
+    assert_eq!(listed(&stops), with(&["AS", "A1", "A2"]), "{stops}");
+    let (_, children) = get(format!("/station-children/{FEED}/AS")).await;
+    assert_eq!(children, json!(["A1", "A2"]));
+    let (_, alternates) = get(format!("/alternateStops/{FEED}/A3")).await;
+    assert_eq!(listed(&alternates), set(&["A1", "A2"]), "{alternates}");
+
+    let close = |stop: &str| {
+        vec![
+            format!(
+                "UPDATE gtfs_stop SET unserviceable = true WHERE gtfs_id = '{FEED}' AND stop_id = '{stop}'"
+            ),
+            bump.clone(),
+        ]
+    };
+    exec(&pool, &close("A1")).await;
+    state.gtfs_service.reload_db_feed(FEED).await.unwrap();
+    let (_, stops) = get(format!("/stops/{FEED}")).await;
+    assert_eq!(listed(&stops), with(&["AS", "A2"]), "{stops}");
+    let (_, station) = get(format!("/stop/{FEED}/AS")).await;
+    assert!(station.get("unserviceable").is_none(), "{station}");
+    let (_, children) = get(format!("/station-children/{FEED}/AS")).await;
+    assert_eq!(
+        children,
+        json!(["A1", "A2"]),
+        "a booking at the station still matches its platform"
+    );
+    let (_, alternates) = get(format!("/alternateStops/{FEED}/A3")).await;
+    assert_eq!(listed(&alternates), set(&["A1", "A2"]), "{alternates}");
+
+    exec(&pool, &close("A2")).await;
+    state.gtfs_service.reload_db_feed(FEED).await.unwrap();
+    let (_, stops) = get(format!("/stops/{FEED}")).await;
+    assert_eq!(
+        listed(&stops),
+        with(&[]),
+        "no bus calls at the station: {stops}"
+    );
+    let (s, station) = get(format!("/stop/{FEED}/AS")).await;
+    assert_eq!(
+        (s, &station["unserviceable"]),
+        (200, &json!(true)),
+        "{station}"
+    );
+    let (_, children) = get(format!("/station-children/{FEED}/AS")).await;
+    assert_eq!(children, json!(["A1", "A2"]));
 
     exec(&pool, &clear_feed()).await;
     let _ = std::fs::remove_dir_all(&dir);

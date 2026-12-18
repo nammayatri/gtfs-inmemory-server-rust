@@ -730,7 +730,7 @@ function stopDiff(ch) {
   // not a true/false row
   const outOfUse = a && "unserviceable" in a
     ? h("p.notice.warning", a.unserviceable
-        ? `${b ? b.name : ch.entity_key} goes out of use: it stays in the feed and in the app, and no bus calls there, so journeys are routed around it.`
+        ? `${b ? b.name : ch.entity_key} goes out of use: no bus calls there and the app does not show it, in search or on its routes, until it is back in use. Journeys are routed around it.`
         : `${b ? b.name : ch.entity_key} is in use again: buses call there from the next build, with the times they had before.`)
     : null;
   // worth a sentence, not a true/false row (docs section 24), same as unserviceable above

@@ -393,13 +393,13 @@ export async function showStop(stopId) {
           : `Your draft changes this ${what}. It is shown as it will be once the draft is committed, with what is live now marked “live”.`,
       }),
       live.deleted ? h("p.notice", "This stop has been removed from the feed.") : null,
-      // out of use: the stop is in the feed and in the app, and no bus calls
-      // there (docs section 21)
+      // out of use: no bus calls there and the app does not show it (docs
+      // section 21)
       s.unserviceable || o.changed.has("unserviceable")
         ? h("p.notice.warning", { role: "status" },
             h("strong", s.unserviceable ? "Out of use" : "Back in use"),
             s.unserviceable
-              ? " — it stays in the feed and in the app, and no bus calls there, so journeys are routed around it."
+              ? " — no bus calls there and the app does not show it, in search or on its routes, until it is back in use. Journeys are routed around it."
               : " — buses call there again from the next build, with the times they had before.",
             o.changed.has("unserviceable") ? h("span.live-value", h("span.live-tag", "live: "), live.unserviceable ? "out of use" : "in use") : null)
         : null,
