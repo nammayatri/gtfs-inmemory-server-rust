@@ -4242,7 +4242,7 @@ Tests: `tests/gtfs_route_inactive_flow.rs` covers every list and lookup above
 through GIMS, and the route listed again after a reload.
 `tests/editor_route_inactive_flow.rs` covers the draft, the list filter, both
 zips and the reloads. Unit tests cover `feed_io::published`,
-`GTFSRouteData::without_routes`, `isActive` and `schema_behind`.
+`GTFSRouteData::listed`, `isActive` and `schema_behind`.
 `dev/ui_smoke.mjs --route-active` runs the dashboard flow against the mock.
 
 ### 18.18 A route's fare tag - `0031_route_tag.sql`
@@ -5073,8 +5073,8 @@ route*.
 ## 21. Unserviceable stops: a stop nobody can board at for a while (2026-09-27)
 
 Roadworks or a barricade close a stop for a few weeks. The stop is not gone, and
-must not be: a passenger looking for it should see it is there and out of use, so
-its `stops.txt` row stays. What changes is that **no trip calls there**, which is
+must not be: it comes back with its place and its times on every route, so its
+`stops.txt` row stays. What changes is that **no trip calls there**, which is
 also exactly what a router needs in order to route around it. One column carries
 it:
 
@@ -5121,13 +5121,40 @@ it comes back with the stop. A fare stage whose first stop is out of use is stil
 that stage: the skipped row's `stop_headsign` passes to the next stop emitted,
 so the stage keeps its label.
 
-The stop stays on the route everywhere a person looks: the GIMS route payload
-carries it with `unserviceable: true` (`NandiStop`), which is what lets an app
-show it greyed out in place rather than have it vanish from the route. So does
-every `RouteStopMapping` answer (`/route-stop-mapping/...`, `/stops/{gtfs_id}`,
-`/stop/{gtfs_id}/{code}`), which is what nammayatri's rider-app reads: it passes
-the flag on as `FRFSStationAPI.unserviceable`, and the app refuses the stop as a
-boarding or alighting stop, saying it is not serviceable for now (2026-11-23).
+**To GIMS it is an inactive stop (2026-12-18).** No route-stop mapping carries
+it and neither does the stops list, the way an inactive route is in no list
+(section 18.17); a lookup of the stop itself still answers, with
+`unserviceable: true`, so a saved stop or an old booking can say what happened
+to it. From 2026-11-23 until then the mappings and the list carried it with the
+flag set. The rider app's stops are that list: its backend builds the public
+transport data from `GET /stops/{g}`, and passes no flag on there.
+
+| Leaves it out | Still has it, with `unserviceable: true` |
+|---|---|
+| `GET /stops/{g}` and its fuzzy search | `GET /stop/{g}/{code}`, `POST /getAllStopsByIds`, the stops of `GET /cached-data` |
+| `GET /route-stop-mapping/{g}/route/{code}` (and `/draw`), `POST /getAllRouteStopMappingsByRouteCodes` | |
+| `GET /route-stop-mapping/{g}/stop/{code}`: 404 for the stop itself, and its platform missing from a station's or a cluster's answer; `POST /getAllRouteStopMappingsByStopCodes` | |
+| `GET /cluster/{g}/routes/{from}/{to}`, `GET /cluster/{g}/destinations/{code}`: nobody boards or alights there | |
+| The mappings of `GET /cached-data`, and what GIMS itself reads from the mappings: a vehicle's stop ETAs and `stops_count` | |
+
+`GET /station-children/{g}/{code}` and `GET /alternateStops/{g}/{code}` are as
+they were, with no flag. The rider backend matches a station's bookings, passes
+and ETAs through its children, so a platform has to stay among them while it is
+out of use.
+
+**A station goes with the last of its platforms.** Once every platform listed
+under it is out of use it is too: it would be in the stop list with nothing to
+board beneath it, as in section 1 for a station none of whose platforms is
+served. With one platform in use it stays, whatever its own flag says. The
+loader decides this (`out_of_use_ids` in `gtfs_db_source.rs`) and puts the answer
+on `GTFSStop.unserviceable`.
+
+`GTFSRouteData::route_calls` and `stop_calls` are the one place that leaves a
+stop out of the mappings: `mappings`, `by_route` and `by_stop` keep it, and every
+mapping answer, and the stops in `/stops`, are read through the two. The other
+stops keep the `sequenceNum` they had, so the gap shows where it was. A fare stage it begins is begun by the stage's next stop
+in use (`isStageStop`), as in the export. A route's `startPoint`, `endPoint` and
+`stopCount` do not move: the closure is temporary and the route is the same one.
 
 ### The change, and what it says
 
@@ -5160,6 +5187,10 @@ out of use** page, and a stop read carries `unserviceable`.
   watchlist; and clearing the flag giving a `stop_times.txt` byte-identical to
   the one before it was set. The last case is a route whose every stop order
   would be too short, which must refuse to submit.
+- `tests/gtfs_route_inactive_flow.rs` covers the table above through GIMS, the
+  fare stage passing to the next stop, the mappings and the stop list back as
+  they were when the stop is in use again, and a station leaving the list with
+  the last of its platforms.
 
 ## 22. Scripted writes without a replay per change (2026-09-30)
 
@@ -6077,8 +6108,8 @@ Tests: `services::off_route_line::tests` (a stop off the line and how far, a ker
 stop on it, stops out of order along the line, a rail route, a route without a
 line, a stop called at twice, applying flags per route and clearing them, and
 which runs cover a version); `services::gtfs_service::tests` (the stops list
-keeping `unserviceable` but dropping `offRouteLine`, and the hash moving with
-the revision only once there is one); `tests/gtfs_off_route_line_flow.rs`, against
+dropping `offRouteLine`, and the hash moving with the revision only once there
+is one); `tests/gtfs_off_route_line_flow.rs`, against
 a real database with two pods on the feed: nothing flagged before a poll has
 measured it; a poll that finds the lock taken measures and stores nothing; the
 pod that measures serves the flags in that poll, and only the bus route flags

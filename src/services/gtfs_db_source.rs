@@ -339,6 +339,34 @@ fn listed_stop_ids<'a>(
     listed
 }
 
+/// The ids of the live `stops` out of use (docs/gtfs-editor.md section 21): each
+/// one flagged, and a station once every platform it is `listed` with is - it
+/// would be in the stop list with nothing under it. A station with a platform
+/// in use stays in use whatever its own flag says: buses call there.
+fn out_of_use_ids<'a>(
+    stops: &'a HashMap<String, StopRow>,
+    listed: &HashSet<&str>,
+) -> HashSet<&'a str> {
+    // parent -> whether any of its listed platforms is in use
+    let mut in_use_under: HashMap<&str, bool> = HashMap::new();
+    for s in stops.values() {
+        if s.location_type != 0 || !listed.contains(s.stop_id.as_str()) {
+            continue;
+        }
+        if let Some(parent) = s.parent_station.as_deref() {
+            *in_use_under.entry(parent).or_default() |= !s.unserviceable;
+        }
+    }
+    stops
+        .values()
+        .filter(|s| match in_use_under.get(s.stop_id.as_str()) {
+            Some(in_use) if s.location_type == 1 => !in_use,
+            _ => s.unserviceable,
+        })
+        .map(|s| s.stop_id.as_str())
+        .collect()
+}
+
 /// How far a route's stage-list stop may be from the stop its own list named
 /// there and still stand in for it. Measured on prod chennai_bus at v209
 /// (2026-11-11): of the 738 unlisted stops a live route's own list still names,
@@ -1109,6 +1137,7 @@ impl GtfsDbSource {
         }
         let listed_ids = listed_stop_ids(&stops, &referenced, all_stops);
         let listed = |s: &StopRow| listed_ids.contains(s.stop_id.as_str());
+        let out_of_use = out_of_use_ids(&stops, &listed_ids);
         let mut stop_ids: Vec<(&Option<i32>, &String)> = stops
             .values()
             .filter(|s| s.location_type <= 1)
@@ -1141,6 +1170,7 @@ impl GtfsDbSource {
                 location_type: s.location_type.to_string(),
                 platform_code: s.platform_code.clone(),
                 description: s.description.clone().filter(|d| !d.trim().is_empty()),
+                unserviceable: out_of_use.contains(s.stop_id.as_str()).then_some(true),
             });
         }
 
@@ -2467,6 +2497,35 @@ mod tests {
         // and a station with no platform at all has nothing to offer either
         let bare = stop_rows(&[("stn_bare", 1, None)]);
         assert!(listed_sorted(&bare, &[], false).is_empty());
+    }
+
+    #[test]
+    fn a_station_is_out_of_use_once_every_platform_listed_under_it_is() {
+        let mut stops = stop_rows(&[
+            ("stn", 1, None),
+            ("p1", 0, Some("stn")),
+            ("p2", 0, Some("stn")),
+            ("unserved", 0, Some("stn")),
+            ("bare", 1, None),
+            ("plain", 0, None),
+        ]);
+        let out = |stops: &HashMap<String, StopRow>| -> Vec<String> {
+            let listed = HashSet::from(["stn", "p1", "p2", "bare", "plain"]);
+            let mut ids: Vec<String> = out_of_use_ids(stops, &listed)
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+            ids.sort();
+            ids
+        };
+        assert!(out(&stops).is_empty(), "no platform is not a closed one");
+        stops.get_mut("p1").unwrap().unserviceable = true;
+        assert_eq!(out(&stops), vec!["p1"], "p2 keeps the station in use");
+        stops.get_mut("stn").unwrap().unserviceable = true;
+        assert_eq!(out(&stops), vec!["p1"], "whatever its own flag says");
+        stops.get_mut("stn").unwrap().unserviceable = false;
+        stops.get_mut("p2").unwrap().unserviceable = true;
+        assert_eq!(out(&stops), vec!["p1", "p2", "stn"], "no bus calls there");
     }
 
     #[test]

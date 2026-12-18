@@ -763,10 +763,10 @@ pub struct RouteStopMapping {
         skip_serializing_if = "Option::is_none"
     )]
     pub is_stage_stop: Option<bool>,
-    /// The stop is out of use for a while (docs/gtfs-editor.md section 21):
-    /// it stays on the route so an app can show it and refuse it as a boarding
-    /// or alighting stop. Stop-wide, so it is the same on every route. Absent
-    /// unless true.
+    /// The stop is out of use for a while (docs/gtfs-editor.md section 21): it
+    /// is inactive, so no route-stop mapping and not the stops list carries it.
+    /// Only a lookup of the stop itself (`/stop/{gtfs_id}/{code}`) does, with
+    /// this set. Absent unless true.
     #[serde(
         rename = "unserviceable",
         default,
@@ -861,6 +861,18 @@ pub struct GTFSStop {
     /// absent, so a stop without one serialises exactly as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Out of use for a while (docs/gtfs-editor.md section 21), or a station
+    /// with no platform in use: inactive, so not in the stops list (`/stops`),
+    /// while a lookup by its code answers with this set. Absent unless true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unserviceable: Option<bool>,
+}
+
+impl GTFSStop {
+    /// Whether the stops list leaves it out ([`GTFSStop::unserviceable`]).
+    pub fn out_of_use(&self) -> bool {
+        self.unserviceable == Some(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -885,13 +897,40 @@ pub struct GTFSRouteData {
 }
 
 impl GTFSRouteData {
-    /// The same data without the routes `gone` names - their mappings out, and
-    /// both indexes pointing at what is left - for a dump of what is listed.
-    pub fn without_routes(&self, gone: &HashSet<&str>) -> GTFSRouteData {
+    /// The mappings a route's answer carries, in its order: every stop it calls
+    /// at. A stop out of use (docs/gtfs-editor.md section 21) is inactive, so it
+    /// is left out; `by_route` itself still has it.
+    pub fn route_calls(&self, route_code: &str) -> Vec<usize> {
+        self.in_use(self.by_route.get(route_code))
+    }
+
+    /// The mappings a stop's answer carries, one per listed route calling there:
+    /// none for a stop out of use, where no bus calls.
+    pub fn stop_calls(&self, stop_code: &str) -> Vec<usize> {
+        self.in_use(self.by_stop.get(stop_code))
+    }
+
+    fn in_use(&self, indices: Option<&Vec<usize>>) -> Vec<usize> {
+        indices
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&i| {
+                self.mappings
+                    .get(i)
+                    .is_some_and(|m| m.unserviceable != Some(true))
+            })
+            .collect()
+    }
+
+    /// The same data without the routes `gone` names and without the stops out
+    /// of use - their mappings out, and both indexes pointing at what is left -
+    /// for a dump of what is listed.
+    pub fn listed(&self, gone: &HashSet<&str>) -> GTFSRouteData {
         let mut out = GTFSRouteData::default();
         let mut moved: Vec<Option<usize>> = vec![None; self.mappings.len()];
         for (i, m) in self.mappings.iter().enumerate() {
-            if !gone.contains(&*m.route_code) {
+            if !gone.contains(&*m.route_code) && m.unserviceable != Some(true) {
                 moved[i] = Some(out.mappings.len());
                 out.mappings.push(m.clone());
             }
@@ -1400,7 +1439,7 @@ mod tests {
             data.by_route.entry(route.into()).or_default().push(i);
             data.by_stop.entry(stop.into()).or_default().push(i);
         }
-        let out = data.without_routes(&HashSet::from(["R2"]));
+        let out = data.listed(&HashSet::from(["R2"]));
         assert_eq!(out.mappings.len(), 2);
         let at = |idx: &[usize]| -> Vec<(String, String)> {
             idx.iter()
@@ -1417,6 +1456,31 @@ mod tests {
         assert!(!out.by_route.contains_key("R2"));
         assert_eq!(at(&out.by_stop["A"]), vec![("R1".into(), "A".into())]);
         assert!(!out.by_stop.contains_key("B"), "B was only R2's");
+    }
+
+    #[test]
+    fn a_stop_out_of_use_is_in_no_route_stop_mapping() {
+        let mut data = GTFSRouteData::default();
+        for (route, stop) in [("R1", "A"), ("R1", "B"), ("R1", "C"), ("R2", "B")] {
+            let i = data.mappings.len();
+            let mut m = (*mapping(route, stop)).clone();
+            m.unserviceable = (stop == "B").then_some(true);
+            data.mappings.push(Arc::new(m));
+            data.by_route.entry(route.into()).or_default().push(i);
+            data.by_stop.entry(stop.into()).or_default().push(i);
+        }
+        assert_eq!(data.route_calls("R1"), vec![0, 2]);
+        assert!(data.route_calls("R2").is_empty());
+        assert!(data.route_calls("nope").is_empty());
+        assert_eq!(data.stop_calls("A"), vec![0]);
+        assert!(data.stop_calls("B").is_empty());
+
+        let dump = data.listed(&HashSet::new());
+        let stops: Vec<&str> = dump.mappings.iter().map(|m| &*m.stop_code).collect();
+        assert_eq!(stops, vec!["A", "C"]);
+        assert_eq!(dump.by_route["R1"], vec![0, 1]);
+        assert!(!dump.by_route.contains_key("R2"));
+        assert!(!dump.by_stop.contains_key("B"));
     }
 
     #[test]
