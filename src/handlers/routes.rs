@@ -26,7 +26,7 @@ use crate::graphql::TripQueryParams;
 use crate::models::{
     BusScheduleDetail, BusScheduleDetails, BusTripCancelResponse, DepotInfo, DepotVehicleInfo,
     FleetOperationInfo, GTFSStop, IdValue, MemoryUsageStats, MinimalEmployee, NandiRoutesRes,
-    RepeatWalkEntry, RouteStopMapping, ScheduleTripRepeatConfig,
+    RepeatWalkEntry, RouteStopMapping, ScheduleTripRepeatConfig, StartingTrip,
     StopCodeFromProviderStopCodeResponse, TripDetails, UpdateWaybillDetailsBody, VehicleData,
     VehicleMetadataResponse, VehicleOperationData, VehicleProperties, VehicleServiceTypeResponse,
 };
@@ -199,6 +199,7 @@ pub fn create_routes(cfg: &mut actix_web::web::ServiceConfig) {
                         web::post().to(fleet_operator_current_operation),
                     )
                     .route("/tripAction", web::post().to(fleet_operator_trip_action))
+                    .route("/trips", web::get().to(get_trips_starting))
                     .route(
                         "/currentTripDetails",
                         web::post().to(fleet_operator_current_trip_details),
@@ -3822,30 +3823,7 @@ pub async fn get_bus_trip_schedule(
     let mut model_by_day = HashMap::new();
     let mut schedule_details: BusScheduleDetails = Vec::new();
     for row in all {
-        let trip_start_time: Option<i64> = if let (Some(hhmm), Some(duty)) =
-            (row.db_start_time.as_deref(), row.duty_date.as_deref())
-        {
-            let date = chrono::NaiveDate::parse_from_str(duty, "%Y-%m-%d").ok();
-            let time = chrono::NaiveTime::parse_from_str(hhmm, "%H:%M").ok();
-            if let (Some(d), Some(t)) = (date, time) {
-                let dt = chrono::NaiveDateTime::new(d, t);
-                if let Some(offset) = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60) {
-                    use chrono::TimeZone;
-                    offset
-                        .from_local_datetime(&dt)
-                        .single()
-                        .map(|dt_tz| dt_tz.timestamp_millis())
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            row.start_time_epoch
-                .as_deref()
-                .and_then(|s| s.parse::<i64>().ok())
-        };
+        let trip_start_time: Option<i64> = row.schedule_start_epoch;
 
         let model_seconds = model_segment_seconds(
             &app_state,
@@ -3947,32 +3925,7 @@ pub async fn get_bus_route_schedule(
         let now_secs = chrono::Utc::now().timestamp();
         let mut schedule_details: BusScheduleDetails = Vec::new();
         for row in all_rows {
-            // Resolve trip start time from (db_start_time HH:MM + duty_date) or
-            // fall back to the stored epoch-millis in start_time_epoch.
-            let trip_start_time: Option<i64> = if let (Some(hhmm), Some(duty)) =
-                (row.db_start_time.as_deref(), row.duty_date.as_deref())
-            {
-                let date = chrono::NaiveDate::parse_from_str(duty, "%Y-%m-%d").ok();
-                let time = chrono::NaiveTime::parse_from_str(hhmm, "%H:%M").ok();
-                if let (Some(d), Some(t)) = (date, time) {
-                    let dt = chrono::NaiveDateTime::new(d, t);
-                    if let Some(offset) = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60) {
-                        use chrono::TimeZone;
-                        offset
-                            .from_local_datetime(&dt)
-                            .single()
-                            .map(|dt_tz| dt_tz.timestamp_millis())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                row.start_time_epoch
-                    .as_deref()
-                    .and_then(|s| s.parse::<i64>().ok())
-            };
+            let trip_start_time = row.schedule_start_epoch;
 
             let model_seconds = model_segment_seconds(
                 &app_state,
@@ -5588,6 +5541,47 @@ pub async fn get_waybills(
         .get_waybills(&gtfs_id, limit, offset)
         .await?;
     Ok(HttpResponse::Ok().json(rows))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct TripsStartingQuery {
+    pub from: chrono::DateTime<chrono::Utc>,
+    pub to: chrono::DateTime<chrono::Utc>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/internal/fleet-operator/{gtfs_id}/trips",
+    tag = "Internal Fleet Operator",
+    params(
+        ("gtfs_id" = String, Path, description = "GTFS feed identifier"),
+        ("from" = String, Query, description = "Exclusive window start, RFC 3339 UTC"),
+        ("to" = String, Query, description = "Inclusive window end, RFC 3339 UTC"),
+    ),
+    responses(
+        (status = 200, description = "Trips of upcoming/online waybills starting in (from, to] that have not started", body = Vec<StartingTrip>),
+        (status = 400, description = "from is not before to"),
+    )
+)]
+pub async fn get_trips_starting(
+    app_state: Data<AppState>,
+    path: Path<String>,
+    query: Query<TripsStartingQuery>,
+) -> AppResult<HttpResponse> {
+    let gtfs_id = path.into_inner();
+    check_gtfs_id(&gtfs_id)?;
+
+    if query.from >= query.to {
+        return Ok(HttpResponse::BadRequest().json(json!({
+            "error": "from must be before to"
+        })));
+    }
+
+    let trips = app_state
+        .db_vehicle_reader_internal
+        .get_trips_starting(&gtfs_id, query.from, query.to)
+        .await?;
+    Ok(HttpResponse::Ok().json(trips))
 }
 
 #[utoipa::path(

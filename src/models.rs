@@ -506,6 +506,16 @@ pub struct RepeatWalkEntry {
     pub waybill_no: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct StartingTrip {
+    pub waybill_no: String,
+    pub duty_date: String,
+    pub waybill_status: String,
+    pub driver_token_no: Option<String>,
+    pub trip_number: i64,
+    pub schedule_start: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct WaybillTripInfo {
     pub waybill_no: String,

@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -9,8 +10,8 @@ use tracing::{debug, error, info, warn};
 
 use crate::models::{
     BusSchedule, DepotInfo, DepotVehicleInfo, FleetOperationInfo, RouteLastScheduleTime,
-    VehicleData, VehicleDataWithRouteId, VehicleProperties, WaybillMetadataResponse, WaybillStatus,
-    WaybillTripInfo,
+    StartingTrip, VehicleData, VehicleDataWithRouteId, VehicleProperties, WaybillMetadataResponse,
+    WaybillStatus, WaybillTripInfo,
 };
 use crate::services::operator::{is_supported_operator_gtfs_id, supported_operator_gtfs_ids};
 use crate::services::route_service_tiers::{
@@ -23,7 +24,7 @@ use crate::tools::error::{AppError, AppResult};
 
 const INTERNAL_SCHEDULE_SNAPSHOT_QUERY: &str = r#"
     WITH live AS MATERIALIZED (
-        SELECT waybill_id, waybill_no, service_type, vehicle_no, duty_date, status, schedule_trip_id, is_flexi
+        SELECT waybill_id, waybill_no, service_type, vehicle_no, duty_date, status, schedule_trip_id, is_flexi, driver_token_no
         FROM waybills_internal
         WHERE gtfs_id = $1 AND status IN ('online', 'upcoming') AND deleted = false
     ),
@@ -75,7 +76,8 @@ const INTERNAL_SCHEDULE_SNAPSHOT_QUERY: &str = r#"
         trip_start_time::text AS start_time_epoch,
         trip_number,
         CASE WHEN status <> 'online' THEN false ELSE is_active_trip END AS is_active_trip,
-        is_completed
+        is_completed,
+        driver_token_no
     FROM trips
 "#;
 
@@ -101,6 +103,12 @@ pub trait VehicleDataReaderInternal: Send + Sync {
         trip_number: i32,
         gtfs_id: &str,
     ) -> AppResult<Vec<ScheduledTrip>>;
+    async fn get_trips_starting(
+        &self,
+        gtfs_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> AppResult<Vec<StartingTrip>>;
     async fn warm_schedule_snapshots(&self) {}
 
     async fn get_route_service_types(
@@ -233,6 +241,15 @@ impl VehicleDataReaderInternal for MockDBVehicleReaderInternal {
         _trip_number: i32,
         _gtfs_id: &str,
     ) -> AppResult<Vec<ScheduledTrip>> {
+        Ok(Vec::new())
+    }
+
+    async fn get_trips_starting(
+        &self,
+        _gtfs_id: &str,
+        _from: DateTime<Utc>,
+        _to: DateTime<Utc>,
+    ) -> AppResult<Vec<StartingTrip>> {
         Ok(Vec::new())
     }
 
@@ -1402,6 +1419,45 @@ impl VehicleDataReaderInternal for DBVehicleReaderInternal {
     ) -> AppResult<Vec<ScheduledTrip>> {
         self.get_waybill_by_waybill_and_trip_impl(waybill_no, trip_number, gtfs_id)
             .await
+    }
+
+    async fn get_trips_starting(
+        &self,
+        gtfs_id: &str,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+    ) -> AppResult<Vec<StartingTrip>> {
+        let snapshot = self.schedule_snapshot(gtfs_id).await.ok_or_else(|| {
+            AppError::Internal(format!("schedule snapshot unavailable for {}", gtfs_id))
+        })?;
+        let mut trips: Vec<StartingTrip> = snapshot
+            .trips_starting(from, to)
+            .filter(|trip| {
+                let online = trip.waybill.status.as_deref() == Some("online");
+                (online || trip.waybill.status.as_deref() == Some("upcoming"))
+                    && !trip.waybill.waybill_no.is_empty()
+                    && trip.is_active_trip != Some(true)
+                    && (!online || trip.is_completed != Some(true))
+            })
+            .filter_map(|trip| {
+                Some(StartingTrip {
+                    waybill_no: trip.waybill.waybill_no.clone(),
+                    duty_date: trip.waybill.duty_date.clone().unwrap_or_default(),
+                    waybill_status: trip.waybill.status.clone().unwrap_or_default(),
+                    driver_token_no: trip.waybill.driver_token_no.clone(),
+                    trip_number: i64::from(trip.trip_number),
+                    schedule_start: DateTime::from_timestamp_millis(trip.schedule_start_epoch?)?,
+                })
+            })
+            .collect();
+        trips.sort_by(|a, b| {
+            (a.schedule_start, &a.waybill_no, a.trip_number).cmp(&(
+                b.schedule_start,
+                &b.waybill_no,
+                b.trip_number,
+            ))
+        });
+        Ok(trips)
     }
 
     async fn get_station_etas(&self, gtfs_id: &str) -> AppResult<HashMap<(String, String), i32>> {
