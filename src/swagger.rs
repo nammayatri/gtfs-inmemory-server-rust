@@ -53,6 +53,7 @@ use crate::services::operator::QueryBody;
         routes::get_depot_routes_v2,
         routes::get_depot_crew_v2,
         routes::get_depot_overview_v2,
+        routes::get_trip_actuals_v2,
         // Bus Schedule
         routes::get_bus_route_schedule,
         routes::get_bus_trip_schedule,

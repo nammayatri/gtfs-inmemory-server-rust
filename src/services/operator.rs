@@ -4110,6 +4110,9 @@ impl OperatorService for DBOperatorService {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::DbError(format!("update_waybill_status: {}", e)))?;
+        if status == "online" {
+            crate::services::trip_actuals::seed(&self.pool, gtfs_id, &waybill_id).await;
+        }
 
         // If status is 'closed' or 'audited' and we have a schedule_trip_id,
         // set all is_active_trip to false and is_completed to false in bus_schedule_trip_detail_internal
@@ -4154,6 +4157,9 @@ impl OperatorService for DBOperatorService {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::DbError(format!("update_waybill_status_v2: {}", e)))?;
+        if status == "online" {
+            crate::services::trip_actuals::seed(&self.pool, gtfs_id, &waybill_id).await;
+        }
 
         if reset_trips {
             // Only look up the schedule_trip_id when we actually need to reset trips.

@@ -8,6 +8,7 @@ use tokio::sync::RwLock;
 use tracing::{error, info};
 
 use crate::services::service_hopper::today_ist;
+use crate::services::trip_actuals;
 use crate::tools::error::{AppError, AppResult};
 use chrono::Datelike;
 
@@ -627,6 +628,7 @@ impl DBFleetOperatorService {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
+        trip_actuals::seed(&self.pool, gtfs_id, &waybill_id).await;
 
         Ok(WaybillRow {
             waybill_id,
@@ -1332,6 +1334,20 @@ impl DBFleetOperatorService {
                     })?;
                 }
             }
+        }
+        let wb = waybill.waybill_id.as_str();
+        let at_ms = timestamp.unwrap_or(sync_now);
+        match action {
+            TripAction::Start => {
+                trip_actuals::record_start(&self.pool, gtfs_id, wb, trip_number, at_ms).await
+            }
+            TripAction::End => {
+                trip_actuals::record_end(&self.pool, gtfs_id, wb, trip_number, at_ms).await
+            }
+            TripAction::Rollback => {
+                trip_actuals::record_rollback(&self.pool, gtfs_id, wb, trip_number).await
+            }
+            TripAction::Reset => {}
         }
         Ok(())
     }

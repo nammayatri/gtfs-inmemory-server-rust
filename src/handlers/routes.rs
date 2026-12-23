@@ -394,7 +394,8 @@ pub fn create_routes(cfg: &mut actix_web::web::ServiceConfig) {
                     .route(
                         "/depots/{depot_id}/overview",
                         web::get().to(get_depot_overview_v2),
-                    ),
+                    )
+                    .route("/trip-actuals", web::get().to(get_trip_actuals_v2)),
             )
             .route(
                 "/depotDataCache/clear",
@@ -1324,6 +1325,79 @@ pub async fn get_depot_overview_v2(
 ) -> AppResult<HttpResponse> {
     let request = depot_day_request(&state, path, &query).await?;
     Ok(HttpResponse::Ok().json(state.db_vehicle_reader.depot_overview(&request).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TripActualsQuery {
+    service_date: chrono::NaiveDate,
+    depot_id: Option<String>,
+    route_id: Option<String>,
+    status: Option<String>,
+    on_time_within_minutes: Option<i64>,
+    late_only: Option<bool>,
+    sort: Option<String>,
+    order: Option<String>,
+    page: Option<i64>,
+    page_size: Option<i64>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/{gtfs_id}/trip-actuals",
+    tag = "Vehicle",
+    params(
+        ("gtfs_id" = String, Path, description = "GTFS feed identifier"),
+        ("serviceDate" = String, Query, description = "Service day, YYYY-MM-DD"),
+        ("depotId" = Option<String>, Query, description = "Depot (entity) ID"),
+        ("routeId" = Option<String>, Query, description = "Route ID"),
+        ("status" = Option<String>, Query, description = "scheduled, started, completed or cancelled"),
+        ("onTimeWithinMinutes" = Option<i64>, Query, description = "Start delay counted as on time, default 5"),
+        ("lateOnly" = Option<bool>, Query, description = "Only trips late to start or end, or overdue to start"),
+        ("sort" = Option<String>, Query, description = "scheduledStart (default), startDelay, endDelay, route or status"),
+        ("order" = Option<String>, Query, description = "asc (default) or desc"),
+        ("page" = Option<i64>, Query, description = "1-based page, default 1"),
+        ("pageSize" = Option<i64>, Query, description = "Rows per page, 1-500, default 100"),
+    ),
+    responses(
+        (status = 200, description = "Scheduled vs actual start and end per trip, with day counts"),
+        (status = 400, description = "Invalid status, sort or order"),
+        (status = 404, description = "FEED_NOT_FOUND"),
+    )
+)]
+pub async fn get_trip_actuals_v2(
+    state: Data<AppState>,
+    path: Path<String>,
+    query: Query<TripActualsQuery>,
+) -> AppResult<HttpResponse> {
+    let gtfs_id = strip_surrounding_quotes(&path.into_inner());
+    check_feed_v2(&gtfs_id)?;
+    if !depot_feed_sources(&gtfs_id).1 {
+        return Err(AppError::NotFoundCoded(
+            error_codes::FEED_NOT_FOUND,
+            format!("gtfs_id '{}' has no internal trip data", gtfs_id),
+        ));
+    }
+    let q = query.into_inner();
+    let request = crate::services::trip_actuals::TripActualsRequest::new(
+        &gtfs_id,
+        q.service_date,
+        q.depot_id,
+        q.route_id,
+        q.status,
+        q.on_time_within_minutes,
+        q.late_only,
+        q.sort,
+        q.order,
+        q.page,
+        q.page_size,
+    )?;
+    Ok(HttpResponse::Ok().json(
+        state
+            .db_vehicle_reader_internal
+            .trip_actuals(&request)
+            .await?,
+    ))
 }
 
 #[utoipa::path(
@@ -6341,5 +6415,40 @@ mod stop_eta_tests {
         let expected =
             (haversine_distance(13.0, 80.0, 13.05, 80.05) / SPEED_KM_PER_HOUR * 3600.0) as i64;
         assert_eq!(etas[1].arrival_time, start / 1000 + expected);
+    }
+}
+
+#[cfg(test)]
+mod trip_actuals_query_tests {
+    use super::TripActualsQuery;
+    use actix_web::web::Query;
+
+    // The exact names rider-app's Nandi client sends.
+    #[test]
+    fn parses_every_parameter_the_rider_app_client_sends() {
+        let q = Query::<TripActualsQuery>::from_query(
+            "serviceDate=2026-12-23&depotId=D7&routeId=R1&status=started&onTimeWithinMinutes=5\
+             &lateOnly=true&sort=startDelay&order=desc&page=2&pageSize=50",
+        )
+        .unwrap()
+        .into_inner();
+        assert_eq!(q.service_date.to_string(), "2026-12-23");
+        assert_eq!(q.depot_id.as_deref(), Some("D7"));
+        assert_eq!(q.route_id.as_deref(), Some("R1"));
+        assert_eq!(q.status.as_deref(), Some("started"));
+        assert_eq!(q.on_time_within_minutes, Some(5));
+        assert_eq!(q.late_only, Some(true));
+        assert_eq!(q.sort.as_deref(), Some("startDelay"));
+        assert_eq!(q.order.as_deref(), Some("desc"));
+        assert_eq!((q.page, q.page_size), (Some(2), Some(50)));
+    }
+
+    #[test]
+    fn only_the_service_date_is_required() {
+        let q = Query::<TripActualsQuery>::from_query("serviceDate=2026-12-23")
+            .unwrap()
+            .into_inner();
+        assert!(q.late_only.is_none() && q.sort.is_none() && q.order.is_none());
+        assert!(Query::<TripActualsQuery>::from_query("sort=route").is_err());
     }
 }

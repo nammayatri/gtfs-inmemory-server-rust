@@ -137,6 +137,15 @@ pub trait VehicleDataReaderInternal: Send + Sync {
         Ok(false)
     }
 
+    async fn trip_actuals(
+        &self,
+        _request: &crate::services::trip_actuals::TripActualsRequest,
+    ) -> AppResult<crate::services::trip_actuals::TripActualsPage> {
+        Err(AppError::Internal(
+            "trip actuals need the internal database".to_string(),
+        ))
+    }
+
     async fn get_waybill_metadata(
         &self,
         gtfs_id: &str,
@@ -1493,7 +1502,25 @@ impl VehicleDataReaderInternal for DBVehicleReaderInternal {
         }
         .map_err(|e| AppError::DbError(format!("cancel_trip update: {}", e)))?;
 
+        if result.rows_affected() > 0 {
+            let at_ms = chrono::Utc::now().timestamp_millis();
+            crate::services::trip_actuals::record_cancel(
+                pool,
+                gtfs_id,
+                &waybill_id,
+                trip_number,
+                at_ms,
+            )
+            .await;
+        }
         Ok(result.rows_affected() > 0)
+    }
+
+    async fn trip_actuals(
+        &self,
+        request: &crate::services::trip_actuals::TripActualsRequest,
+    ) -> AppResult<crate::services::trip_actuals::TripActualsPage> {
+        crate::services::trip_actuals::list(self.pool()?, request).await
     }
 
     async fn get_vehicle_service_type(
