@@ -3,8 +3,8 @@
 
 use chrono::NaiveDate;
 use gtfs_routes_service::services::trip_actuals::{
-    create_scheduled_rows, list, record_cancel, record_end, record_rollback, record_start,
-    TripActualsRequest,
+    create_missing_scheduled_rows, create_scheduled_rows, ist_duty_dates, list, record_cancel,
+    record_end, record_rollback, record_start, TripActualsRequest,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -34,7 +34,7 @@ async fn local_pool() -> Option<PgPool> {
 }
 
 const FIXTURE: &[&str] = &[
-    "CREATE TEMP TABLE waybills_internal (gtfs_id text, waybill_id text, waybill_no text, entity_id text, duty_date text, vehicle_no text, driver_token_no text, conductor_token_no text, schedule_trip_id text, is_flexi boolean, deleted boolean)",
+    "CREATE TEMP TABLE waybills_internal (gtfs_id text, waybill_id text, waybill_no text, entity_id text, duty_date text, vehicle_no text, driver_token_no text, conductor_token_no text, schedule_trip_id text, is_flexi boolean, deleted boolean, status text)",
     "CREATE TEMP TABLE bus_schedule_trip_detail_internal (gtfs_id text, schedule_trip_id text, trip_number int, trip_type text, route_number_id text, start_time text, end_time text, status text, deleted boolean)",
     "CREATE TEMP TABLE bus_schedule_trip_flexi_internal (gtfs_id text, waybill_id text, trip_number int, trip_type text, route_number_id text, start_time text, end_time text, deleted boolean)",
     "CREATE TEMP TABLE bus_trip_actual_internal (gtfs_id text NOT NULL, waybill_id text NOT NULL, trip_number int NOT NULL, duty_date text NOT NULL, waybill_no text, entity_id text, route_id text, vehicle_no text, driver_token_no text, conductor_token_no text, scheduled_start bigint, scheduled_end bigint, actual_start bigint, actual_end bigint, status text NOT NULL DEFAULT 'scheduled', cancelled_at bigint, cancel_reason text, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(), PRIMARY KEY (gtfs_id, waybill_id, trip_number))",
@@ -338,4 +338,78 @@ async fn an_unknown_sort_or_order_is_a_bad_request() {
         );
         assert!(r.is_err(), "{sort} {order}");
     }
+}
+
+#[tokio::test]
+async fn a_tap_on_a_trip_missing_from_the_schedule_keeps_the_actual() {
+    let Some(pool) = local_pool().await else {
+        return;
+    };
+    fixture(&pool).await;
+    // W3 points at a schedule trip that is gone, so no schedule rows can be built for it.
+    sqlx::query("INSERT INTO waybills_internal VALUES ('kolkata_bus','W3','WB-3','7','2026-10-15','WB3333','D3','C3','GONE',false,false)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    record_start(&pool, GTFS, "W3", 1, START_0600).await;
+    record_end(&pool, GTFS, "W3", 1, END_0630).await;
+    record_cancel(&pool, GTFS, "W3", 2, START_0600).await;
+    // An unknown waybill has nothing to attach to: no row and no panic.
+    record_start(&pool, GTFS, "NOPE", 1, START_0600).await;
+
+    let page = list(&pool, &request(Some("7"), None)).await.unwrap();
+    assert_eq!(page.trips.len(), 2, "{:?}", page.trips);
+    let t1 = page.trips.iter().find(|t| t.trip_number == 1).unwrap();
+    assert_eq!(t1.status, "completed");
+    assert_eq!(
+        (t1.actual_start, t1.actual_end),
+        (Some(START_0600), Some(END_0630))
+    );
+    assert_eq!((t1.scheduled_start, t1.start_delay_sec), (None, None));
+    let t2 = page.trips.iter().find(|t| t.trip_number == 2).unwrap();
+    assert_eq!(t2.status, "cancelled");
+    // A bare row has no schedule to be late against.
+    let late = list(&pool, &sorted("startDelay", "desc", true))
+        .await
+        .unwrap();
+    assert!(late.trips.is_empty(), "{:?}", late.trips);
+}
+
+#[tokio::test]
+async fn the_catch_up_fills_online_waybills_that_have_no_rows() {
+    let Some(pool) = local_pool().await else {
+        return;
+    };
+    fixture(&pool).await;
+    sqlx::query("UPDATE waybills_internal SET status = CASE waybill_id WHEN 'W1' THEN 'online' ELSE 'upcoming' END")
+        .execute(&pool)
+        .await
+        .unwrap();
+    // Online but on an older duty date than the catch-up covers.
+    sqlx::query("INSERT INTO waybills_internal VALUES ('kolkata_bus','W9','WB-9','7','2026-10-01','WB9','D9','C9','ST1',false,false,'online')")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let dates = vec!["2026-10-15".to_string()];
+    assert_eq!(
+        create_missing_scheduled_rows(&pool, &dates).await.unwrap(),
+        1
+    );
+    let page = list(&pool, &request(None, None)).await.unwrap();
+    assert_eq!(page.counts.planned, 3, "trips 1, 2 and 5 of W1 only");
+    assert!(page.trips.iter().all(|t| t.waybill_id == "W1"));
+    assert_eq!(
+        create_missing_scheduled_rows(&pool, &dates).await.unwrap(),
+        0,
+        "nothing is left to fill"
+    );
+}
+
+#[test]
+fn catch_up_dates_are_today_and_yesterday_in_ist() {
+    let now = chrono::DateTime::parse_from_rfc3339("2026-10-15T20:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert_eq!(ist_duty_dates(now), vec!["2026-10-16", "2026-10-15"]);
 }

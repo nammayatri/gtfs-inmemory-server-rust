@@ -117,6 +117,25 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
+    // Safety net: trip rows for waybills that went online without creating them.
+    let trip_rows_reader = app_state.db_vehicle_reader_internal.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(300));
+        loop {
+            tick.tick().await;
+            let dates =
+                gtfs_routes_service::services::trip_actuals::ist_duty_dates(chrono::Utc::now());
+            match trip_rows_reader
+                .create_missing_trip_actual_rows(&dates)
+                .await
+            {
+                Ok(0) => {}
+                Ok(n) => info!("trip actuals catch-up tried {n} waybills without trip rows"),
+                Err(e) => error!("trip actuals catch-up failed: {e}"),
+            }
+        }
+    });
+
     // Waybill repeater reconciler: safety net for the operators in
     // REPEATER_AUTOMATION_ENABLED_GTFS_IDS (empty by default). See operator.rs.
     let operator_service_clone = app_state.operator_service.clone();

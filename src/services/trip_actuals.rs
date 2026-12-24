@@ -3,7 +3,7 @@
 
 use serde::Serialize;
 use sqlx::{FromRow, PgPool};
-use tracing::error;
+use tracing::{error, warn};
 
 use crate::tools::error::{AppError, AppResult};
 
@@ -54,6 +54,8 @@ fn scheduled_rows_flexi_sql() -> String {
 }
 
 /// Creates the waybill's trip rows as `scheduled`. Safe to repeat. Never fails the caller.
+/// Whatever sets a waybill online must call this; `create_missing_scheduled_rows` catches the
+/// writers that do not, but only after its next pass.
 pub async fn create_scheduled_rows(pool: &PgPool, gtfs_id: &str, waybill_id: &str) {
     for sql in [scheduled_rows_regular_sql(), scheduled_rows_flexi_sql()] {
         if let Err(e) = sqlx::query(&sql)
@@ -64,6 +66,49 @@ pub async fn create_scheduled_rows(pool: &PgPool, gtfs_id: &str, waybill_id: &st
         {
             error!("trip_actuals create_scheduled_rows failed for waybill_id={waybill_id}: {e}");
         }
+    }
+}
+
+/// Makes sure the trip has a row before an action updates it. The schedule rows come first; when
+/// they cannot be built (trip gone from the schedule, bad time), a bare row with no scheduled
+/// times is added so the actual is kept instead of dropped.
+async fn prepare_row(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32) {
+    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
+    let inserted = sqlx::query(
+        "INSERT INTO bus_trip_actual_internal \
+           (gtfs_id, waybill_id, trip_number, duty_date, waybill_no, entity_id, vehicle_no, \
+            driver_token_no, conductor_token_no) \
+         SELECT w.gtfs_id, w.waybill_id::text, $3, w.duty_date, w.waybill_no, w.entity_id::text, \
+                w.vehicle_no, w.driver_token_no, w.conductor_token_no \
+         FROM waybills_internal w \
+         WHERE w.gtfs_id = $1 AND w.waybill_id::text = $2 AND w.deleted = false \
+           AND w.duty_date IS NOT NULL \
+         ON CONFLICT (gtfs_id, waybill_id, trip_number) DO NOTHING",
+    )
+    .bind(gtfs_id)
+    .bind(waybill_id)
+    .bind(trip)
+    .execute(pool)
+    .await;
+    match inserted {
+        Ok(r) if r.rows_affected() > 0 => {
+            warn!("trip_actuals bare row for waybill_id={waybill_id} trip={trip}: not in the schedule rows");
+        }
+        Ok(_) => {
+            let exists: Result<bool, _> = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM bus_trip_actual_internal \
+                 WHERE gtfs_id = $1 AND waybill_id = $2 AND trip_number = $3)",
+            )
+            .bind(gtfs_id)
+            .bind(waybill_id)
+            .bind(trip)
+            .fetch_one(pool)
+            .await;
+            if matches!(exists, Ok(false)) {
+                error!("trip_actuals no row for waybill_id={waybill_id} trip={trip}: waybill unknown or has no duty_date, actual dropped");
+            }
+        }
+        Err(e) => error!("trip_actuals bare row failed for waybill_id={waybill_id}: {e}"),
     }
 }
 
@@ -78,9 +123,42 @@ async fn run(
     }
 }
 
+/// Duty dates the catch-up covers: today and yesterday in IST (an overnight duty keeps its date).
+pub fn ist_duty_dates(now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    let today = (now + chrono::Duration::minutes(330)).date_naive();
+    [today, today - chrono::Duration::days(1)]
+        .iter()
+        .map(|d| d.format("%Y-%m-%d").to_string())
+        .collect()
+}
+
+/// Fills the trip rows of online waybills on `duty_dates` that have none, for whatever set them
+/// online without calling `create_scheduled_rows`. Idempotent, so every replica may run it.
+/// Returns how many waybills it tried; one with no schedule trips is tried again on each pass.
+pub async fn create_missing_scheduled_rows(
+    pool: &PgPool,
+    duty_dates: &[String],
+) -> AppResult<usize> {
+    let missing: Vec<(String, String)> = sqlx::query_as(
+        "SELECT w.gtfs_id, w.waybill_id::text FROM waybills_internal w \
+         WHERE w.status = 'online' AND w.deleted = false AND w.duty_date = ANY($1) \
+           AND NOT EXISTS (SELECT 1 FROM bus_trip_actual_internal a \
+                           WHERE a.gtfs_id = w.gtfs_id AND a.waybill_id = w.waybill_id::text) \
+         LIMIT 500",
+    )
+    .bind(duty_dates)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::DbError(format!("trip_actuals missing rows: {e}")))?;
+    for (gtfs_id, waybill_id) in &missing {
+        create_scheduled_rows(pool, gtfs_id, waybill_id).await;
+    }
+    Ok(missing.len())
+}
+
 /// Start keeps the first real start, clears any end, and puts later trips back to scheduled.
 pub async fn record_start(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
+    prepare_row(pool, gtfs_id, waybill_id, trip).await;
     run(
         pool,
         "start",
@@ -106,7 +184,7 @@ pub async fn record_start(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: 
 }
 
 pub async fn record_end(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
+    prepare_row(pool, gtfs_id, waybill_id, trip).await;
     run(
         pool,
         "end",
@@ -135,7 +213,7 @@ pub async fn record_rollback(pool: &PgPool, gtfs_id: &str, waybill_id: &str, tri
 }
 
 pub async fn record_cancel(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
+    prepare_row(pool, gtfs_id, waybill_id, trip).await;
     run(
         pool,
         "cancel",

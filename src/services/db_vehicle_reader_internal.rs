@@ -146,6 +146,11 @@ pub trait VehicleDataReaderInternal: Send + Sync {
         ))
     }
 
+    /// Trip rows for online waybills that have none; 0 without the internal database.
+    async fn create_missing_trip_actual_rows(&self, _duty_dates: &[String]) -> AppResult<usize> {
+        Ok(0)
+    }
+
     async fn get_waybill_metadata(
         &self,
         gtfs_id: &str,
@@ -1521,6 +1526,13 @@ impl VehicleDataReaderInternal for DBVehicleReaderInternal {
         request: &crate::services::trip_actuals::TripActualsRequest,
     ) -> AppResult<crate::services::trip_actuals::TripActualsPage> {
         crate::services::trip_actuals::list(self.pool()?, request).await
+    }
+
+    async fn create_missing_trip_actual_rows(&self, duty_dates: &[String]) -> AppResult<usize> {
+        let Ok(pool) = self.pool() else {
+            return Ok(0);
+        };
+        crate::services::trip_actuals::create_missing_scheduled_rows(pool, duty_dates).await
     }
 
     async fn get_vehicle_service_type(
