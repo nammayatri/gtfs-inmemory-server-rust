@@ -628,7 +628,7 @@ impl DBFleetOperatorService {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        trip_actuals::seed(&self.pool, gtfs_id, &waybill_id).await;
+        trip_actuals::create_scheduled_rows(&self.pool, gtfs_id, &waybill_id).await;
 
         Ok(WaybillRow {
             waybill_id,

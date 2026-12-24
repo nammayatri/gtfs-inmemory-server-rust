@@ -18,7 +18,7 @@ fn ms_expr(col: &str) -> String {
     )
 }
 
-fn seed_sql(trips_join: &str, waybill_kind: &str) -> String {
+fn scheduled_rows_sql(trips_join: &str, waybill_kind: &str) -> String {
     format!(
         "INSERT INTO bus_trip_actual_internal \
            (gtfs_id, waybill_id, trip_number, duty_date, waybill_no, entity_id, route_id, vehicle_no, \
@@ -36,8 +36,8 @@ fn seed_sql(trips_join: &str, waybill_kind: &str) -> String {
     )
 }
 
-fn seed_regular_sql() -> String {
-    seed_sql(
+fn scheduled_rows_regular_sql() -> String {
+    scheduled_rows_sql(
         "JOIN bus_schedule_trip_detail_internal t ON t.schedule_trip_id::text = w.schedule_trip_id::text \
            AND t.gtfs_id = w.gtfs_id AND t.trip_type <> 'dead-trip' AND t.deleted = false \
            AND LOWER(COALESCE(t.status, 'active')) <> 'inactive'",
@@ -45,8 +45,8 @@ fn seed_regular_sql() -> String {
     )
 }
 
-fn seed_flexi_sql() -> String {
-    seed_sql(
+fn scheduled_rows_flexi_sql() -> String {
+    scheduled_rows_sql(
         "JOIN bus_schedule_trip_flexi_internal t ON t.waybill_id::text = w.waybill_id::text \
            AND t.gtfs_id = w.gtfs_id AND t.trip_type <> 'dead-trip' AND t.deleted = false",
         "w.is_flexi",
@@ -54,15 +54,15 @@ fn seed_flexi_sql() -> String {
 }
 
 /// Creates the waybill's trip rows as `scheduled`. Safe to repeat. Never fails the caller.
-pub async fn seed(pool: &PgPool, gtfs_id: &str, waybill_id: &str) {
-    for sql in [seed_regular_sql(), seed_flexi_sql()] {
+pub async fn create_scheduled_rows(pool: &PgPool, gtfs_id: &str, waybill_id: &str) {
+    for sql in [scheduled_rows_regular_sql(), scheduled_rows_flexi_sql()] {
         if let Err(e) = sqlx::query(&sql)
             .bind(gtfs_id)
             .bind(waybill_id)
             .execute(pool)
             .await
         {
-            error!("trip_actuals seed failed for waybill_id={waybill_id}: {e}");
+            error!("trip_actuals create_scheduled_rows failed for waybill_id={waybill_id}: {e}");
         }
     }
 }
@@ -80,7 +80,7 @@ async fn run(
 
 /// Start keeps the first real start, clears any end, and puts later trips back to scheduled.
 pub async fn record_start(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    seed(pool, gtfs_id, waybill_id).await;
+    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
     run(
         pool,
         "start",
@@ -106,7 +106,7 @@ pub async fn record_start(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: 
 }
 
 pub async fn record_end(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    seed(pool, gtfs_id, waybill_id).await;
+    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
     run(
         pool,
         "end",
@@ -135,7 +135,7 @@ pub async fn record_rollback(pool: &PgPool, gtfs_id: &str, waybill_id: &str, tri
 }
 
 pub async fn record_cancel(pool: &PgPool, gtfs_id: &str, waybill_id: &str, trip: i32, at_ms: i64) {
-    seed(pool, gtfs_id, waybill_id).await;
+    create_scheduled_rows(pool, gtfs_id, waybill_id).await;
     run(
         pool,
         "cancel",
