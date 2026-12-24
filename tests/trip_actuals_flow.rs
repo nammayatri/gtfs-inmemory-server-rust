@@ -160,4 +160,24 @@ async fn actuals_survive_the_next_days_run_and_cancel_is_recorded() {
     .await
     .unwrap();
     assert!(cancelled_at.0.is_some());
+
+    // A writer that set both waybills online without creating rows: the catch-up fills them.
+    exec(&pool, "DELETE FROM bus_trip_actual_internal").await;
+    let dates = vec!["2026-10-15".to_string(), "2026-10-16".to_string()];
+    assert_eq!(
+        reader
+            .create_missing_trip_actual_rows(&dates)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(actual(&pool, "WB-DAY1", 2).await.0, "scheduled");
+    assert_eq!(actual(&pool, "WB-DAY2", 1).await.0, "scheduled");
+    assert_eq!(
+        reader
+            .create_missing_trip_actual_rows(&dates)
+            .await
+            .unwrap(),
+        0
+    );
 }
