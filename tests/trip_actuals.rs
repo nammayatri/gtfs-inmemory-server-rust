@@ -3,7 +3,8 @@
 
 use chrono::NaiveDate;
 use gtfs_routes_service::services::trip_actuals::{
-    list, record_cancel, record_end, record_rollback, record_start, seed, TripActualsRequest,
+    create_scheduled_rows, list, record_cancel, record_end, record_rollback, record_start,
+    TripActualsRequest,
 };
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
@@ -89,14 +90,14 @@ fn sorted(sort: &str, order: &str, late_only: bool) -> TripActualsRequest {
 }
 
 #[tokio::test]
-async fn seeding_builds_ist_scheduled_times_and_skips_dead_and_inactive_trips() {
+async fn creating_scheduled_rows_builds_ist_times_and_skips_dead_and_inactive_trips() {
     let Some(pool) = local_pool().await else {
         return;
     };
     fixture(&pool).await;
-    seed(&pool, GTFS, "W1").await;
-    seed(&pool, GTFS, "W1").await; // repeating changes nothing
-    seed(&pool, GTFS, "W2").await;
+    create_scheduled_rows(&pool, GTFS, "W1").await;
+    create_scheduled_rows(&pool, GTFS, "W1").await; // repeating changes nothing
+    create_scheduled_rows(&pool, GTFS, "W2").await;
 
     let page = list(&pool, &request(None, None)).await.unwrap();
     let numbers: Vec<_> = page
