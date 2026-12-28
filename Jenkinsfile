@@ -8,6 +8,10 @@
 //
 // dataImage: the Nandi commit whose data image to build on, or `latest`. Left
 // empty - as it is when a push starts the job - nothing is built.
+//
+// codeFrom: which GIMS code to build. Empty: this checkout's. `running`: the commit
+// of the version system-control-centre runs now, so a data release carries no new
+// GIMS code. Or a commit.
 
 // ------------------------------------------------------------------ where the image goes
 //
@@ -109,6 +113,11 @@ pipeline {
       defaultValue: '',
       description: 'The Nandi commit whose GTFS data image to build on (e.g. ae603a: gtfs-routes-service-rust:ae603a-data in ECR 147728078333, from a Nandi build with buildGimsData), or latest for the newest one there. Empty: nothing is built.'
     )
+    string(
+      name: 'codeFrom',
+      defaultValue: '',
+      description: 'The GIMS code to build on the data image: empty for this checkout, running for the commit of the version system-control-centre runs now (a data-only release: no new GIMS code), or a commit. running reads SCC as the CI user (scc-nandi-ci-prod).'
+    )
     choice(
       name: 'targetEnv',
       choices: ['sandbox', 'prod', 'both'],
@@ -154,6 +163,27 @@ pipeline {
             if (env.BRANCH_NAME != 'main') {
               error "sccRelease releases prod from main only, not ${env.BRANCH_NAME}"
             }
+          }
+          // The release script runs from a copy: the commit checked out below may
+          // be older than the script.
+          def tmp = "${env.WORKSPACE}@tmp/gims-release"
+          env.SCC_RELEASE_PY = "${tmp}/scc_release.py"
+          sh "rm -rf '${tmp}' && mkdir -p '${tmp}' && cp scripts/jenkins/scc_release.py scripts/jenkins/running_version.py '${tmp}/'"
+          def codeFrom = (params.codeFrom ?: '').trim()
+          if (codeFrom) {
+            if (codeFrom == 'running') {
+              withCredentials([usernamePassword(credentialsId: 'scc-nandi-ci-prod', usernameVariable: 'SCC_USER', passwordVariable: 'SCC_PASS')]) {
+                def out = sh(script: "python3 '${tmp}/running_version.py' --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER", returnStdout: true)
+                codeFrom = out.readLines().find { it.startsWith('CODE_COMMIT=') }.minus('CODE_COMMIT=').trim()
+                echo "codeFrom=running: ${out.readLines().find { it.startsWith('VERSION=') }}"
+              }
+            }
+            if (!(codeFrom ==~ /[0-9a-f]{6,40}/)) {
+              error "codeFrom must be running or a commit, not '${codeFrom}'."
+            }
+            sh "git cat-file -e '${codeFrom}^{commit}' 2>/dev/null || git fetch --quiet origin '${codeFrom}'"
+            sh "git checkout --quiet --detach '${codeFrom}'"
+            env.LAST_COMMIT_HASH = sh(script: "git rev-parse HEAD", returnStdout: true).trim().substring(0, 6)
           }
           // the data images live in the GIMS repo of ECR 147728078333
           def ecrHost = "${env.AWS_PROD_ACCOUNT}.dkr.ecr.ap-south-1.amazonaws.com"
@@ -227,7 +257,7 @@ pipeline {
               sh '''
                 set -eu
                 date_tag=$(date +%Y.%m.%d)
-                python3 scripts/jenkins/scc_release.py --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER --env PROD \
+                python3 "$SCC_RELEASE_PY" --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER --env PROD \
                   --tracker-type BackendScheduler --pods 4 \
                   --version "$IMAGE_TAG" --image "$IMAGE_TAG" --release-tag "GIMS_${date_tag}_${IMAGE_TAG}_PROD" \
                   --release-manager automatic-from-jenkins \
