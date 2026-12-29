@@ -53,6 +53,18 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Drafts from a plan another job worked out (docs/gtfs-editor.md section 37)
+    let args: Vec<String> = env::args().collect();
+    if let Some(i) = args.iter().position(|a| a == "--draft-from-plan") {
+        let (Some(plan), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            anyhow::bail!("usage: --draft-from-plan <plan.json> <drafts.json>");
+        };
+        gtfs_routes_service::editor::plan_draft::run_job(&app_config, plan, out)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
+
     // Create application state
     let port = app_config.port;
     let polling_enabled = app_config.polling_enabled;
