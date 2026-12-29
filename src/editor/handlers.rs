@@ -1514,7 +1514,7 @@ fn describe_waypoint(w: &svc::Waypoint) -> String {
 }
 
 /// The 502 for a road route OSRM would not give, saying why and where.
-fn osrm_failure(f: &osrm::RouteFailure, waypoints: &[svc::Waypoint]) -> EditorError {
+pub(super) fn osrm_failure(f: &osrm::RouteFailure, waypoints: &[svc::Waypoint]) -> EditorError {
     use osrm::FailReason as R;
     let wp = |i: Option<usize>| i.and_then(|i| waypoints.get(i));
     let (from, to) = match (f.leg, f.waypoint) {

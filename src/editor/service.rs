@@ -4499,6 +4499,27 @@ async fn preview_once(
     Ok(route)
 }
 
+/// The stop rows of many routes with a draft applied: applied once, read, rolled
+/// back, like a route preview.
+pub async fn preview_stop_rows(
+    state: &EditorState,
+    ctx: &Ctx,
+    id: Uuid,
+    routes: &[String],
+) -> EditorResult<HashMap<String, Vec<Value>>> {
+    retry_transient(|| async {
+        let mut tx = state.pool.begin().await?;
+        let set = load_set(&mut tx, id, false).await?;
+        let changes = load_changes_to_apply(&mut tx, id).await?;
+        lock_feed(&mut tx, &set.gtfs_id).await?;
+        evaluate(&mut tx, &set.gtfs_id, &changes, &ctx.user.email).await?;
+        let rows = load_routes_read_rows(&mut tx, &set.gtfs_id, routes).await;
+        tx.rollback().await?;
+        rows
+    })
+    .await
+}
+
 /// A record file's rows (section 18) with a draft applied: applied, read,
 /// rolled back, like a route preview.
 pub async fn preview_records(

@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-const HAND_DRAWN: [&str; 2] = ["manual", "upload"];
+pub(super) const HAND_DRAWN: [&str; 2] = ["manual", "upload"];
 const OSRM_BUDGET: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy)]
@@ -181,6 +181,19 @@ impl RouteRow {
         self.polyline_source
             .as_deref()
             .is_some_and(|s| HAND_DRAWN.contains(&s))
+    }
+
+    /// The thresholds for replacing this route's line. A road line is drawn through
+    /// the stops, so it misses none whichever way the buses go: how many stops the
+    /// GPS line misses is no reason to keep it.
+    fn thresholds(&self, t: Thresholds) -> Thresholds {
+        match self.polyline_source.as_deref() {
+            Some("osrm") => Thresholds {
+                max_missed_stops: usize::MAX,
+                ..t
+            },
+            _ => t,
+        }
     }
 }
 
@@ -544,7 +557,7 @@ async fn check_route(
         .finish(state.osrm_url.as_deref(), &q, &path, evidence, OSRM_BUDGET)
         .await;
     // the comparison is points x segments: off the async thread, like the build
-    let (current, thresholds) = (r.encoded_polyline.clone(), s.thresholds);
+    let (current, thresholds) = (r.encoded_polyline.clone(), r.thresholds(s.thresholds));
     let (decision, diff, answer) = tokio::task::spawn_blocking(move || {
         let (decision, diff) = decide(current.as_deref(), &answer, &stops, &thresholds);
         (decision, diff, answer)
@@ -1203,6 +1216,29 @@ mod tests {
             &Thresholds::default(),
         );
         assert_eq!(d, Decision::Skip("misses_stops: 6 of 6 (live 0)".into()));
+    }
+
+    #[test]
+    fn a_road_line_gives_way_to_the_buses_however_many_stops_they_miss() {
+        let old = straight();
+        let new: Vec<_> = old.iter().map(|&p| east(p, 300.0)).collect();
+        let decided = |source: &str| {
+            let r = RouteRow {
+                route_id: "1".into(),
+                short_name: None,
+                encoded_polyline: Some(osrm::encode_polyline(&old)),
+                polyline_source: Some(source.into()),
+            };
+            decide(
+                r.encoded_polyline.as_deref(),
+                &good_answer(&new, 0.0),
+                &stops_on(&old),
+                &r.thresholds(Thresholds::default()),
+            )
+            .0
+        };
+        assert_eq!(decided("osrm"), Decision::Propose("changed"));
+        assert!(matches!(decided("gps"), Decision::Skip(_)));
     }
 
     #[test]
