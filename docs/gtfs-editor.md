@@ -5894,8 +5894,9 @@ full day was 22.5 M pings from 4,587 buses, and scanning it took 0.4 s.
 - *Stops*: a changed line is proposed when it misses (more than 30 m away) at
   most 5 served stops (`max_missed_stops`), or no more than the live line
   misses; failing both, `misses_stops: N of M (live K)`. A stop no line
-  reaches (a wrong position) does not block a route. No live line: proposed
-  whatever its stops; the draft's note says how many it passes.
+  reaches (a wrong position) does not block a route. No live line, or a road
+  route through the stops (`osrm`, which misses none whichever way the buses
+  go): proposed whatever its stops.
 
 **The drafts.** A week's proposals go into drafts of at most `draft_size` (100)
 routes: changed lines first, then routes without a line, never both in one
@@ -7021,9 +7022,20 @@ an error or a conflict is taken out with all its changes and listed as refused,
 so what is left can be submitted as it is. A draft with no route left is
 discarded.
 
+**Road lines.** A route the plan creates, makes active or gives new stages also
+gets a map line until the weekly sync (section 25) has seen its buses: a road
+route through its stops as the draft has them (OSRM, as `polyline:osrm`), added
+as a `route/update` of its own with `polyline_source: "osrm"`. Only where it is
+needed: the route has no line, or its line does not come within 100 m of a stop
+the draft adds. A line drawn by hand (`manual`, `upload`) stays. The plan itself
+cannot carry a line. A line is an extra: when OSRM has no road, or does not
+answer, the route is drafted without one and listed in `no_line`. After three
+routes in a row without an answer, or 5 minutes in all, OSRM is not asked again
+in that run.
+
 **The answer**, `drafts.json`: `{"drafts": [{title, change_set_id, url, routes,
-refused: [{route_id, why}]}]}`, with `error` when the run stopped. It is written
-on failure too, and the process then exits 1.
+refused: [{route_id, why}], lines, no_line: [{route_id, why}]}]}`, with `error`
+when the run stopped. It is written on failure too, and the process then exits 1.
 
 Which routes to propose again is the job's business, not this mode's: it makes
 the drafts it is given.
@@ -7031,4 +7043,5 @@ the drafts it is given.
 Tests: `editor::plan_draft::tests` (what a plan may change, the file's shape) and
 `tests/editor_plan_draft_flow.rs` (drafts made, a refused route left out whole,
 an empty draft discarded, nothing live changed, the map-line sync leaving these
-drafts alone, a moved feed, a missing account).
+drafts alone, a moved feed, a missing account; with a fake OSRM, which routes get
+a road line, a stop with no road, and OSRM down).
