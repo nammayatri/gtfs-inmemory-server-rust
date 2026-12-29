@@ -6970,3 +6970,65 @@ distance once moved, the change in the draft (new id, `cloned_from`, no stop
 code), Duplicate on a stop new in the draft, a stop that is not there; and
 `prm_60eae26809` merged into `60eae26809` with `merge_prm_stop` a warning and the
 draft still submittable.
+
+## 37. Drafts from a plan file (2026-12-29)
+
+A job outside GIMS can work out route changes and leave them to a person as
+drafts. It writes a plan, and the server's own binary puts it into drafts:
+
+```sh
+GTFS_DRAFT_AUTHOR_EMAIL=gps-polyline-sync@… \
+  ./gtfs-routes-service --draft-from-plan /work/plan.json /work/drafts.json
+```
+
+It is a process of its own, like the GPS sync (section 25): it reads the
+deployment's dhall config, starts only the editor's state and exits. There is no
+new endpoint or token, so nothing on the network can write a draft this way.
+`GTFS_DRAFT_AUTHOR_EMAIL` is an ordinary editor account an admin creates once
+(a viewer without grants is enough); nobody signs in with it. The MTC route check
+uses the map-line sync's account (section 25). That sync takes a route it proposes
+again out of the account's earlier drafts, but only the change that holds a map
+line, so the check's changes stay. A route in a submitted check draft gets no new
+map line until that draft is reviewed. The drafts are left unsubmitted: a person
+checks and submits each, and someone else approves it. Code:
+`src/editor/plan_draft.rs`.
+
+The first job is the daily MTC route check. It compares chennai_bus with MTC's own
+route list and runs this as the second of its pod's three steps, between the
+comparison and the report.
+
+**The plan.**
+
+```json
+{"gtfs_id": "chennai_bus", "feed_version": 242, "drafts": [
+  {"title": "MTC check 2026-12-29: …", "description": "…", "routes": [
+    {"route_id": "6715", "changes": [
+      {"entity": "route", "op": "create", "entity_key": "6715", "after": {"route_id": "6715", "short_name": "113CT", "long_name": "…", "route_type": 3}},
+      {"entity": "route_stages", "op": "replace", "entity_key": "6715", "after": {"stages": [{"stage_id": "stg_…", "direction": "up"}]}}]}]}]}
+```
+
+- Only `route/create` (id, number, name, type), `route/update` (`short_name`,
+  `active`) and `route_stages/replace` are taken. One change of any other kind,
+  or for another route than the one it is listed under, refuses the whole plan
+  before anything is written.
+- `base_stages_hash` is filled in from the live list, so a later commit to the
+  route's stages is a conflict as usual.
+- `feed_version` must be the live version. If the feed moved since the plan was
+  worked out, no further draft is made.
+
+**A route goes in whole or not at all.** The draft is replayed, and a route with
+an error or a conflict is taken out with all its changes and listed as refused,
+so what is left can be submitted as it is. A draft with no route left is
+discarded.
+
+**The answer**, `drafts.json`: `{"drafts": [{title, change_set_id, url, routes,
+refused: [{route_id, why}]}]}`, with `error` when the run stopped. It is written
+on failure too, and the process then exits 1.
+
+Which routes to propose again is the job's business, not this mode's: it makes
+the drafts it is given.
+
+Tests: `editor::plan_draft::tests` (what a plan may change, the file's shape) and
+`tests/editor_plan_draft_flow.rs` (drafts made, a refused route left out whole,
+an empty draft discarded, nothing live changed, the map-line sync leaving these
+drafts alone, a moved feed, a missing account).

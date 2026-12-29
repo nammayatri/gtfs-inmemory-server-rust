@@ -26,6 +26,7 @@ pub mod import_jobs;
 pub mod jwt;
 pub mod map_tiles;
 pub mod migration;
+pub mod plan_draft;
 pub mod position_reviews;
 pub mod proposals;
 pub mod records;

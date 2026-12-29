@@ -862,8 +862,9 @@ async fn run_locked(
 
 /// Takes the routes now in this run's drafts (`new`) out of this account's
 /// earlier drafts, and discards an earlier draft left with nothing in it. Other
-/// routes stay where they are.
-async fn replace_in_earlier_drafts(
+/// routes stay where they are, and so does a change that is not a map line: the
+/// MTC route check drafts as the same account (docs section 37).
+pub async fn replace_in_earlier_drafts(
     state: &EditorState,
     ctx: &Ctx,
     gtfs_id: &str,
@@ -874,7 +875,8 @@ async fn replace_in_earlier_drafts(
         "SELECT c.change_set_id, c.change_id FROM gtfs_change c \
          JOIN gtfs_change_set s ON s.change_set_id = c.change_set_id \
          WHERE s.gtfs_id = $1 AND s.created_by = $2 AND s.status = 'draft' \
-         AND NOT (s.change_set_id = ANY($3)) AND c.entity = 'route' AND c.entity_key = ANY($4)",
+         AND NOT (s.change_set_id = ANY($3)) AND c.entity = 'route' AND c.entity_key = ANY($4) \
+         AND c.after ->> 'encoded_polyline' IS NOT NULL",
     )
     .bind(gtfs_id)
     .bind(ctx.user.user_id)
