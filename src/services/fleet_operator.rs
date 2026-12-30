@@ -123,14 +123,17 @@ pub struct EmployeeLoginResponse {
     pub verified: bool,
     pub token: Option<String>,
     pub role: Option<Role>,
+    pub mobile_no: Option<String>,
 }
 
 /// Map a matched `(token_no, designation_name)` login row into a response. Shared by
 /// every `auth_type`: once an employee row is found — by whichever credential — deriving
 /// the badge token and role is identical, so only the lookup query differs per auth type.
-fn login_response_from_row(row: Option<(String, Option<String>)>) -> EmployeeLoginResponse {
+fn login_response_from_row(
+    row: Option<(String, Option<String>, Option<String>)>,
+) -> EmployeeLoginResponse {
     match row {
-        Some((token, designation_name)) => {
+        Some((token, designation_name, mobile_no)) => {
             let role = designation_name.as_deref().and_then(|n| match n {
                 "driver" => Some(Role::Driver),
                 "conductor" => Some(Role::Conductor),
@@ -140,12 +143,14 @@ fn login_response_from_row(row: Option<(String, Option<String>)>) -> EmployeeLog
                 verified: true,
                 token: Some(token),
                 role,
+                mobile_no,
             }
         }
         None => EmployeeLoginResponse {
             verified: false,
             token: None,
             role: None,
+            mobile_no: None,
         },
     }
 }
@@ -1660,9 +1665,9 @@ impl FleetOperatorService for DBFleetOperatorService {
                     AppError::BadRequest("password_hash is required for email auth".into())
                 })?;
 
-                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
                     r#"
-                    SELECT e.token_no, LOWER(d.designation_name)
+                    SELECT e.token_no, LOWER(d.designation_name), e.mobile_no
                     FROM employees_internal e
                     LEFT JOIN designations_internal d
                       ON d.designation_id = e.designation_id
@@ -1698,9 +1703,9 @@ impl FleetOperatorService for DBFleetOperatorService {
                 // The id a conductor/driver types is their badge number (token_no); the
                 // password is still verified. token_no is also what verify() keys off, so
                 // the token returned here round-trips as the operator badge token.
-                let row: Option<(String, Option<String>)> = sqlx::query_as(
+                let row: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
                     r#"
-                    SELECT e.token_no, LOWER(d.designation_name)
+                    SELECT e.token_no, LOWER(d.designation_name), e.mobile_no
                     FROM employees_internal e
                     LEFT JOIN designations_internal d
                       ON d.designation_id = e.designation_id
@@ -1732,6 +1737,7 @@ impl FleetOperatorService for DBFleetOperatorService {
                 verified: false,
                 token: None,
                 role: None,
+                mobile_no: None,
             }),
         }
     }
@@ -1845,15 +1851,20 @@ mod tests {
 
     #[test]
     fn login_response_maps_driver_designation() {
-        let res = login_response_from_row(Some(("BADGE-1".into(), Some("driver".into()))));
+        let res = login_response_from_row(Some((
+            "BADGE-1".into(),
+            Some("driver".into()),
+            Some("9876543210".into()),
+        )));
         assert!(res.verified);
         assert_eq!(res.token.as_deref(), Some("BADGE-1"));
         assert!(matches!(res.role, Some(Role::Driver)));
+        assert_eq!(res.mobile_no.as_deref(), Some("9876543210"));
     }
 
     #[test]
     fn login_response_maps_conductor_designation() {
-        let res = login_response_from_row(Some(("BADGE-2".into(), Some("conductor".into()))));
+        let res = login_response_from_row(Some(("BADGE-2".into(), Some("conductor".into()), None)));
         assert!(res.verified);
         assert_eq!(res.token.as_deref(), Some("BADGE-2"));
         assert!(matches!(res.role, Some(Role::Conductor)));
@@ -1863,12 +1874,13 @@ mod tests {
     fn login_response_verified_with_no_role_for_unknown_designation() {
         // A matched employee with a designation we don't map (or none) is still a valid
         // login — verified is true and a token is returned, only the role is absent.
-        let res = login_response_from_row(Some(("BADGE-3".into(), Some("supervisor".into()))));
+        let res =
+            login_response_from_row(Some(("BADGE-3".into(), Some("supervisor".into()), None)));
         assert!(res.verified);
         assert_eq!(res.token.as_deref(), Some("BADGE-3"));
         assert!(res.role.is_none());
 
-        let res = login_response_from_row(Some(("BADGE-4".into(), None)));
+        let res = login_response_from_row(Some(("BADGE-4".into(), None, None)));
         assert!(res.verified);
         assert_eq!(res.token.as_deref(), Some("BADGE-4"));
         assert!(res.role.is_none());
@@ -1881,6 +1893,7 @@ mod tests {
         assert!(!res.verified);
         assert!(res.token.is_none());
         assert!(res.role.is_none());
+        assert!(res.mobile_no.is_none());
     }
 
     // ── login: request validation guards ─────────────────────────────────────────

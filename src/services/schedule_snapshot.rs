@@ -25,6 +25,8 @@ pub struct ScheduleTripRow {
     pub trip_number: i32,
     pub is_active_trip: Option<bool>,
     pub is_completed: Option<bool>,
+    #[sqlx(default)]
+    pub driver_token_no: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +38,7 @@ pub struct ScheduledTrip {
     pub status: Option<String>,
     pub db_start_time: Option<String>,
     pub start_time_epoch: Option<String>,
+    pub schedule_start_epoch: Option<i64>,
     pub trip_number: Option<i32>,
     pub is_active_trip: Option<bool>,
     pub is_completed: Option<bool>,
@@ -48,6 +51,7 @@ pub struct SnapshotWaybill {
     pub vehicle_no: String,
     pub duty_date: Option<String>,
     pub status: Option<String>,
+    pub driver_token_no: Option<String>,
 }
 
 #[derive(Debug)]
@@ -55,6 +59,7 @@ pub struct SnapshotTrip {
     pub waybill: Arc<SnapshotWaybill>,
     pub db_start_time: Option<String>,
     pub start_time_epoch: Option<String>,
+    pub schedule_start_epoch: Option<i64>,
     pub trip_number: i32,
     pub is_active_trip: Option<bool>,
     pub is_completed: Option<bool>,
@@ -70,6 +75,7 @@ impl SnapshotTrip {
             status: self.waybill.status.clone(),
             db_start_time: self.db_start_time.clone(),
             start_time_epoch: self.start_time_epoch.clone(),
+            schedule_start_epoch: self.schedule_start_epoch,
             trip_number: Some(self.trip_number),
             is_active_trip: self.is_active_trip,
             is_completed: self.is_completed,
@@ -82,6 +88,7 @@ pub struct ScheduleSnapshot {
     trips: Vec<SnapshotTrip>,
     by_route: HashMap<String, Vec<usize>>,
     by_waybill: HashMap<String, Vec<usize>>,
+    by_duty_date: HashMap<String, Vec<usize>>,
 }
 
 impl ScheduleSnapshot {
@@ -110,6 +117,7 @@ impl ScheduleSnapshot {
                         vehicle_no: row.vehicle_no,
                         duty_date: row.duty_date,
                         status: row.status,
+                        driver_token_no: row.driver_token_no,
                     })
                 })
                 .clone();
@@ -128,10 +136,23 @@ impl ScheduleSnapshot {
                 .entry(waybill.waybill_no.clone())
                 .or_default()
                 .push(i);
+            if let Some(duty_date) = &waybill.duty_date {
+                snapshot
+                    .by_duty_date
+                    .entry(duty_date.clone())
+                    .or_default()
+                    .push(i);
+            }
+            let schedule_start_epoch = schedule_start_epoch(
+                row.db_start_time.as_deref(),
+                waybill.duty_date.as_deref(),
+                row.start_time_epoch.as_deref(),
+            );
             snapshot.trips.push(SnapshotTrip {
                 waybill,
                 db_start_time: row.db_start_time,
                 start_time_epoch: row.start_time_epoch,
+                schedule_start_epoch,
                 trip_number: row.trip_number,
                 is_active_trip: row.is_active_trip,
                 is_completed: if seen_active {
@@ -168,11 +189,62 @@ impl ScheduleSnapshot {
             .filter(move |t| t.trip_number == trip_number)
     }
 
+    pub fn trips_starting(
+        &self,
+        from: chrono::DateTime<chrono::Utc>,
+        to: chrono::DateTime<chrono::Utc>,
+    ) -> impl Iterator<Item = &SnapshotTrip> {
+        let ist = chrono::Duration::minutes(5 * 60 + 30);
+        let last_duty_date = (to + ist).date_naive();
+        (from + ist)
+            .date_naive()
+            .iter_days()
+            .take_while(move |duty_date| *duty_date <= last_duty_date)
+            .flat_map(move |duty_date| {
+                self.indexed(
+                    self.by_duty_date
+                        .get(&duty_date.format("%Y-%m-%d").to_string()),
+                )
+            })
+            .filter(move |trip| {
+                trip.schedule_start_epoch.is_some_and(|start| {
+                    start > from.timestamp_millis() && start <= to.timestamp_millis()
+                })
+            })
+    }
+
     fn indexed<'a>(
         &'a self,
         ids: Option<&'a Vec<usize>>,
     ) -> impl Iterator<Item = &'a SnapshotTrip> {
         ids.into_iter().flatten().rev().map(|&i| &self.trips[i])
+    }
+}
+
+fn schedule_start_epoch(
+    db_start_time: Option<&str>,
+    duty_date: Option<&str>,
+    start_time_epoch: Option<&str>,
+) -> Option<i64> {
+    if let (Some(hhmm), Some(duty)) = (db_start_time, duty_date) {
+        let date = chrono::NaiveDate::parse_from_str(duty, "%Y-%m-%d").ok();
+        let time = chrono::NaiveTime::parse_from_str(hhmm, "%H:%M").ok();
+        if let (Some(d), Some(t)) = (date, time) {
+            let dt = chrono::NaiveDateTime::new(d, t);
+            if let Some(offset) = chrono::FixedOffset::east_opt(5 * 3600 + 30 * 60) {
+                use chrono::TimeZone;
+                offset
+                    .from_local_datetime(&dt)
+                    .single()
+                    .map(|dt_tz| dt_tz.timestamp_millis())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        start_time_epoch.and_then(|s| s.parse::<i64>().ok())
     }
 }
 
