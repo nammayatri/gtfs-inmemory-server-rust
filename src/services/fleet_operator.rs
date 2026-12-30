@@ -899,12 +899,13 @@ impl DBFleetOperatorService {
             let row: Option<(
                 String,
                 Option<chrono::NaiveDate>,
+                Option<chrono::NaiveDate>,
                 Vec<i16>,
                 String,
                 Option<String>,
                 Option<String>,
             )> = sqlx::query_as(
-                "SELECT repeat_status, valid_until, recurrence_days,
+                "SELECT repeat_status, valid_from, valid_until, recurrence_days,
                         schedule_id::text, schedule_number_name, start_time
                  FROM public.bus_schedule_trip_internal
                  WHERE schedule_trip_id::text = $1 AND gtfs_id = $2",
@@ -917,6 +918,7 @@ impl DBFleetOperatorService {
 
             let Some((
                 repeat_status,
+                valid_from,
                 valid_until,
                 recurrence_days,
                 schedule_id,
@@ -947,7 +949,8 @@ impl DBFleetOperatorService {
                     }
                 }
                 let iso_weekday = i16::try_from(candidate.weekday().number_from_monday()).unwrap_or(0);
-                if recurrence_days.contains(&iso_weekday) {
+                let before_window = valid_from.is_some_and(|from| candidate < from);
+                if !before_window && recurrence_days.contains(&iso_weekday) {
                     next_date = Some(candidate);
                     break;
                 }
