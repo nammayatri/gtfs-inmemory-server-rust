@@ -4,7 +4,8 @@
 The GIMS job uses this for codeFrom=running: a data release must not carry new
 GIMS code, so it builds the commit that is running now. GIMS versions are
 <nandi data commit>-<gims commit> (nandi's GTFS data image, then this repo), with
-a v<hex> suffix when SCC had used the name before.
+a v<hex> suffix when SCC had used the name before. A release made by hand in SCC
+may be named after the GIMS commit alone (b4117e, 30 Dec 2026); that is read too.
 
   SCC_URL, SCC_USER and SCC_PASS in the environment (the CI user).
   python3 scripts/jenkins/running_version.py --app-group GIMS --service BECKN_GTFS_INMEMORY_DATA_SERVER
@@ -22,7 +23,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import scc_release  # noqa: E402
 
-VERSION = re.compile(r"^[0-9a-f]{6,40}-([0-9a-f]{6,40})(?:v[0-9a-f]*)?$")
+VERSION = re.compile(r"^(?:[0-9a-f]{6,40}-)?([0-9a-f]{6,40})(?:v[0-9a-f]*)?$")
 
 
 def code_commit(version: str):
@@ -55,7 +56,7 @@ def main(argv=None, environ=None) -> int:
         return 1
     commit = code_commit(version)
     if not commit:
-        print(f"running version {version!r} is not <data commit>-<gims commit>: give codeFrom a commit instead",
+        print(f"running version {version!r} is not [<data commit>-]<gims commit>: give codeFrom a commit instead",
               file=sys.stderr)
         return 1
     print(f"VERSION={version}")
