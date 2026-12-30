@@ -38,8 +38,7 @@ for the run (its token lasts 24 hours) and signed out at the end:
 
   POST {SCC_URL}/auth/login
   GET  {SCC_URL}/running-version?product=<app group>&service=<service>
-  POST {SCC_URL}/releases/create
-  POST {SCC_URL}/releases/<id>/approve      (--pre-approve)
+  POST {SCC_URL}/releases/create            (--pre-approve: is_approved and approvedBy in the body)
   GET  {SCC_URL}/releases/<id>
   POST {SCC_URL}/auth/logout
 
@@ -235,7 +234,7 @@ class Pat:
 
 
 class CiUser:
-    """A CI account, over SCC's REST API. Signs in for the run and approves as itself."""
+    """A CI account, over SCC's REST API. Signs in for the run; a create with is_approved is approved by this account."""
 
     name = "CI user"
     can_approve = True
@@ -281,20 +280,6 @@ class CiUser:
 
     def create(self, body: Dict[str, object], timeout: float) -> Tuple[int, str]:
         return _http("POST", self.base + "/releases/create", self._headers(), json.dumps(body).encode("utf-8"), timeout)
-
-    def approve(self, release_id: str, approved_by: str, timeout: float) -> None:
-        body = json.dumps({"approvedBy": approved_by}).encode("utf-8")
-        status, text = _http("POST", f"{self.base}/releases/{release_id}/approve", self._headers(), body, timeout)
-        try:
-            data = json.loads(text)
-        except ValueError:
-            data = None
-        # a refusal is {"code": ..., "message": ...} or {"status": "ERROR", ...}
-        refused = status >= 400 or (isinstance(data, dict) and (data.get("code") or data.get("status") == "ERROR"))
-        # SCC honours is_approved on a create made by a signed-in account, so the release
-        # is usually approved already and a second approval is refused
-        if refused and "already approved" not in text:
-            raise SccError(f"release {release_id} was created but not approved (HTTP {status}): {' '.join(text.split())[:200]}")
 
     def get(self, release_id: str, timeout: float) -> Tuple[int, str]:
         return _http("GET", f"{self.base}/releases/{release_id}", self._headers(), None, timeout)
@@ -442,8 +427,6 @@ def main(argv=None, environ=None) -> int:
                                           f"{re.sub(r'v[0-9a-f]*$', '', running)}...{re.sub(r'v[0-9a-f]*$', '', args.version)}")
         release_id = create_unique(scc, body, args.suffix_on_conflict, out=lambda m: print(m, flush=True))
         print(f"SCC_RELEASE_ID={release_id}")
-        if isinstance(scc, CiUser) and args.pre_approve:
-            scc.approve(release_id, scc.email, 30)
         print(f"system-control-centre release {release_id} created with the {scc.name}"
               + (", approved" if args.pre_approve else " - approve it there"), flush=True)
         wait(scc, release_id, args.poll, args.max_misses,
