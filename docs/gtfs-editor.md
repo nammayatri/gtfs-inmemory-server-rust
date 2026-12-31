@@ -3111,28 +3111,32 @@ The webhook starts nandi's own pipeline (`ny-internal/nandi/main`) with
     POST https://<jenkins>/generic-webhook-trigger/invoke
     header  token: ${env:NANDI_WEBHOOK_TOKEN}
     body    {"cause": "GTFS editor ${event:gtfs_id} v${event:feed_version}",
-             "releaseFromEditor": true, "nandiTarget": "${event:target}",
-             "sccCreateRelease": true}
+             "releaseFromEditor": true, "nandiTarget": "${event:target}"}
 
 The trigger reads the parameters from the JSON body only. It ignores a query
 string, so `invoke?releaseFromEditor=true` starts a build with
 `releaseFromEditor` off (nandi/main #708). Leave `deployNormalNandiToProd` and
 `deployNormalNandiToMaster` out of the body: the job refuses them with
-`releaseFromEditor`. Leave `sccCreateRelease` out until Jenkins has
-`scc-sync-api-key`.
+`releaseFromEditor`.
 
-Its first stage runs `release_from_db.sh` with `MARK_RELEASED=false`, then commits
-and pushes the zip and fails unless `origin/main` holds it, so every image is
-built from the new zip. After the images are pushed it creates the Nandi release
-in system-control-centre (`POST /releases/create`, service `BECKN_NANDI_PROD`),
-left for someone to approve there unless `sccPreApprove`, and waits for SCC to
-report `COMPLETED`; only then does it run `export_mapping_from_db.py
---mark-released`. `released_version` therefore never moves for a build or a
-rollout that failed, or one nobody approved. Jenkins needs the secret-file
-credential `nandi-chennai-bus-env` (the generator's `.env`), the secret-text
-credential `scc-sync-api-key` (SCC's `SYNC_CLUSTER_API_KEY`) and push access for
+**For prod** (2026-12-31) that pipeline does not build: it starts the nightly
+GTFS release and ends. The nightly job releases what is committed and not yet
+released - the feed's planner, then GIMS's data - and records it in
+`released_version`, so a press is that release, without the wait. Before this a
+press only pushed images, for a planner this feed's riders no longer used, and
+left the rest to a person.
+
+**For master** it builds. Its first stage runs `release_from_db.sh` with
+`MARK_RELEASED=false`, then commits and pushes the zip and fails unless
+`origin/main` holds it, so every image is built from the new zip; the build ends
+by naming the image for someone to release. The nightly job starts the same
+pipeline with the releases on, and once they are `COMPLETED` it runs
+`export_mapping_from_db.py --mark-released`: `released_version` therefore never
+moves for a build or a rollout that failed. Jenkins needs the secret-file
+credential `nandi-chennai-bus-env` (the generator's `.env`) and push access for
 the ny-jenkins key. A pipeline registers its trigger when it runs, so until main
-has built a Jenkinsfile with the trigger the webhook answers that no job matched.
+has built a Jenkinsfile with the trigger the webhook answers that no job
+matched.
 
 ## 17. A map line from GPS (2026-09-21)
 
@@ -5347,7 +5351,8 @@ approves and commits, exactly as a draft they made by hand - so it gives an
 editor no power they did not have, and taking master's side of a conflict
 (`take`) is theirs too. **The whole feed's file stays an admin's**: it plans
 every step of the feed and the first one fixes `since_version` for every later
-one. An editor who sends one is refused before anything is planned: 403
+one (the migration job of section 38 reads the later ones in too). An editor who
+sends one is refused before anything is planned: 403
 `role_required`, `details: {kind: "full", needs: "admin"}`. A viewer reads in
 nothing. Before this an editor could download nothing to read in and was
 refused reading in a draft an admin had downloaded for them; the dashboard's
@@ -7045,3 +7050,71 @@ Tests: `editor::plan_draft::tests` (what a plan may change, the file's shape) an
 an empty draft discarded, nothing live changed, the map-line sync leaving these
 drafts alone, a moved feed, a missing account; with a fake OSRM, which routes get
 a road line, a stop with no road, and OSRM down).
+
+## 38. Master to prod by a job (2026-12-31)
+
+Section 23 moves master's work to prod as a file that a person downloads, reads
+in, commits, and reads in again for every step. Two modes of the server's binary
+let a scheduled job do the carrying. What a person still does is the part that
+decides: approve and commit each draft.
+
+```sh
+# on master: the whole feed's file, unless the feed is still at version 538
+GTFS_DRAFT_AUTHOR_EMAIL=… ./gtfs-routes-service --export-migration \
+  chennai_bus stops,routes,stages /work/master.zip /work/export.json 538
+# on prod: the first step with something to do becomes submitted drafts
+GTFS_DRAFT_AUTHOR_EMAIL=… ./gtfs-routes-service --import-migration \
+  chennai_bus /work/master.zip /work/import.json
+```
+
+Each is a process of its own, like `--draft-from-plan` (section 37): it reads the
+deployment's dhall config, starts only the editor's state and exits. The job
+stores the file somewhere both sides reach. It is still the only thing that
+moves: neither side holds a connection or a credential of the other's.
+
+**What the account may do.** `GTFS_DRAFT_AUTHOR_EMAIL` is an ordinary editor
+account; a viewer without grants is enough. Over the API the whole feed's file
+stays an admin's to write and to read in. These modes let the account do those
+two things and submit what it read in, and no endpoint leads to them. It cannot
+approve or commit (nobody reviews what they submitted), never takes master's side
+of a conflict, and cannot change the feed's settings, so turning stages on stays
+an admin's. A feed's first migration does too: it fixes from which version on
+prod's own edits are kept, and without one the job gets `since_version_required`.
+
+**One run on prod** ends in one `outcome`:
+
+| | |
+|---|---|
+| `waiting` | a migration draft is open, whoever read it in: nothing is compared |
+| `drafted` | the first step with something to do is drafted and submitted |
+| `up_to_date` | compared, and nothing to draft; `left_out` says what does not move |
+| `turned_down` | the last drafts were discarded or rejected, and neither side has changed since |
+| `unchanged` | the last comparison found nothing, and neither side has changed since |
+
+So one person commits a draft, and the next run drafts the next step from
+whatever master's newest file is by then. Every comparison is audited
+`migration_checked` with both versions, its outcome and what it left out. That row
+is how the next run knows there is nothing new, without comparing again under the
+feed's lock.
+
+**A draft turned down** is made again once master or prod has changed, from what
+they are then. To keep prod's value for good, edit it on prod: that is prod's own
+edit, which a migration keeps and lists. To drop the change, undo it on master.
+
+A file older than one already read in is refused (`older_file`): it would propose
+master's old values.
+
+**The answers.** `export.json`: `{gtfs_id, version, written}`; `written` is false,
+and there is no file, when the feed is at the version given. `import.json`:
+`{gtfs_id, outcome, master_version, prod_version, drafts: [{change_set_id, title,
+url, status, changes, created_at, not_submitted}], next_steps: [{title, changes}],
+left_out: [{id, what, why, new}], left_out_total}`. `left_out` is prod's own edits
+kept and the changes prod refused; `new` ones were not in the comparison before.
+A draft that cannot be submitted stays a draft, with `not_submitted` saying why.
+Both have `error` when the run stopped; it is written on failure too, and the
+process then exits 1.
+
+Code: `src/editor/migration_job.rs`. Test: `tests/editor_migration_job_flow.rs`
+(two databases, as section 23's): each outcome, a person committing step after
+step, the account refused approval and commit, prod's own edit kept and told as
+new once, nothing before an admin's first migration, and the files it must refuse.

@@ -21,6 +21,7 @@ use crate::services::osrm;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -110,6 +111,41 @@ fn allowed(route_id: &str, c: &NewChange) -> Result<(), String> {
     }
 }
 
+/// The editor's state and the account to work as, for a job run as a process of
+/// its own.
+pub(super) async fn start(config: &AppConfig) -> Result<(Arc<EditorState>, String), String> {
+    let author = std::env::var(AUTHOR_ENV)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or(format!("{AUTHOR_ENV} is not set"))?;
+    let state = EditorState::init(config)
+        .await
+        .ok_or("the GTFS editor is not enabled or its config is incomplete")?;
+    Ok((state, author))
+}
+
+/// The editor account a job works as.
+pub(super) async fn account(state: &EditorState, email: &str) -> EditorResult<Ctx> {
+    let user = auth::user_for_email(state, email)
+        .await?
+        .filter(|u| u.status == "active")
+        .ok_or_else(|| {
+            EditorError::bad_request(
+                "author_missing",
+                format!("editor account {email} is missing or not active"),
+            )
+        })?;
+    Ok(Ctx { user })
+}
+
+pub(super) fn draft_url(state: &EditorState, id: Uuid) -> String {
+    format!(
+        "https://{}/internal/gtfs-editor/ui/#/drafts/{id}",
+        state.audience
+    )
+}
+
 /// Make the plan's drafts. The whole plan is checked before anything is written.
 pub async fn run(state: &EditorState, author_email: &str, plan: &Plan) -> EditorResult<Drafts> {
     for r in plan.drafts.iter().flat_map(|d| &d.routes) {
@@ -118,16 +154,7 @@ pub async fn run(state: &EditorState, author_email: &str, plan: &Plan) -> Editor
                 .map_err(|why| EditorError::bad_request("plan_not_allowed", why))?;
         }
     }
-    let author = auth::user_for_email(state, author_email)
-        .await?
-        .filter(|u| u.status == "active")
-        .ok_or_else(|| {
-            EditorError::bad_request(
-                "author_missing",
-                format!("editor account {author_email} is missing or not active"),
-            )
-        })?;
-    let ctx = Ctx { user: author };
+    let ctx = account(state, author_email).await?;
     let mut out = Drafts::default();
     let mut roads = Roads {
         until: Instant::now() + LINES_BUDGET,
@@ -244,12 +271,7 @@ async fn make_draft(
     Ok(Made {
         title: d.title.clone(),
         change_set_id: (!empty).then_some(id),
-        url: (!empty).then(|| {
-            format!(
-                "https://{}/internal/gtfs-editor/ui/#/drafts/{id}",
-                state.audience
-            )
-        }),
+        url: (!empty).then(|| draft_url(state, id)),
         routes: kept.len(),
         refused,
         lines,
@@ -505,14 +527,7 @@ async fn job(config: &AppConfig, plan_path: &str) -> Result<Drafts, String> {
         info!("the plan has no drafts");
         return Ok(Drafts::default());
     }
-    let author = std::env::var(AUTHOR_ENV)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .ok_or(format!("{AUTHOR_ENV} is not set"))?;
-    let state = EditorState::init(config)
-        .await
-        .ok_or("the GTFS editor is not enabled or its config is incomplete")?;
+    let (state, author) = start(config).await?;
     run(&state, &author, &plan)
         .await
         .map_err(|e| format!("{}: {}", e.code, e.message))

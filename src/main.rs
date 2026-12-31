@@ -65,6 +65,42 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Master to prod without a person moving the file (docs/gtfs-editor.md section 38)
+    if let Some(i) = args.iter().position(|a| a == "--export-migration") {
+        let (Some(g), Some(scopes), Some(zip), Some(out)) = (
+            args.get(i + 1),
+            args.get(i + 2),
+            args.get(i + 3),
+            args.get(i + 4),
+        ) else {
+            anyhow::bail!(
+                "usage: --export-migration <feed> <scopes> <out.zip> <out.json> [version you have]"
+            );
+        };
+        let have = args.get(i + 5).map(String::as_str);
+        gtfs_routes_service::editor::migration_job::export_job(
+            &app_config,
+            g,
+            scopes,
+            have,
+            zip,
+            out,
+        )
+        .await
+        .map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
+    if let Some(i) = args.iter().position(|a| a == "--import-migration") {
+        let (Some(g), Some(zip), Some(out)) = (args.get(i + 1), args.get(i + 2), args.get(i + 3))
+        else {
+            anyhow::bail!("usage: --import-migration <feed> <in.zip> <out.json>");
+        };
+        gtfs_routes_service::editor::migration_job::import_job(&app_config, g, zip, out)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        return Ok(());
+    }
+
     // Create application state
     let port = app_config.port;
     let polling_enabled = app_config.polling_enabled;

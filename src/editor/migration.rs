@@ -392,8 +392,7 @@ pub fn parse_scopes(asked: Option<&str>) -> EditorResult<Vec<String>> {
         .collect())
 }
 
-/// The whole feed, as much of it as `scopes` says, as a migration file. Read in
-/// one repeatable-read snapshot, so the files agree with each other.
+/// The whole feed, as much of it as `scopes` says, as a migration file. Admin.
 pub async fn export_feed(
     state: &EditorState,
     ctx: &Ctx,
@@ -401,6 +400,18 @@ pub async fn export_feed(
     scopes: &[String],
 ) -> EditorResult<ExportFile> {
     ctx.require_admin()?;
+    Ok(write_feed(state, ctx, g, scopes).await?.1)
+}
+
+/// [`export_feed`] without its role check, for the migration job
+/// (`migration_job`); with the version the file holds. Read in one
+/// repeatable-read snapshot, so the files agree with each other.
+pub(super) async fn write_feed(
+    state: &EditorState,
+    ctx: &Ctx,
+    g: &str,
+    scopes: &[String],
+) -> EditorResult<(i64, ExportFile)> {
     let mut tx = state.pool.begin().await?;
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
@@ -473,10 +484,13 @@ pub async fn export_feed(
                "sha256": super::crypto::sha256_hex(&bytes)}),
     )
     .await?;
-    Ok(ExportFile {
-        name: format!("{g}-full-v{version}.migration.zip"),
-        bytes,
-    })
+    Ok((
+        version,
+        ExportFile {
+            name: format!("{g}-full-v{version}.migration.zip"),
+            bytes,
+        },
+    ))
 }
 
 // ---------------------------------------------------------------- state
@@ -1080,20 +1094,9 @@ impl Report {
     }
 }
 
-/// Read a migration file into feed `g` (section 23): checked, then drafted as
-/// its kind says. Only where `is_master` is false. One committed draft's file
-/// is an editor's of the feed to read in: it becomes a prod draft that a
-/// second person approves, as one made by hand would. The whole feed's is an
-/// admin's: it plans every step of the feed and remembers `since_version`.
-pub async fn import(
-    pool: &PgPool,
-    is_master: bool,
-    ctx: &Ctx,
-    g: &str,
-    bytes: &[u8],
-    opts: &ImportOpts,
-) -> EditorResult<Report> {
-    ctx.require_feed_role(g, Role::Editor)?;
+/// A migration file that may be read into feed `g` here: this is prod, and the
+/// file is master's and that feed's.
+pub(super) fn package_for(is_master: bool, g: &str, bytes: &[u8]) -> EditorResult<Package> {
     if is_master {
         return Err(EditorError::bad_request(
             "import_on_master",
@@ -1117,7 +1120,25 @@ pub async fn import(
             format!("this file is feed {}'s, not feed {g}'s", m.gtfs_id),
         ));
     }
-    match m.kind.as_str() {
+    Ok(pkg)
+}
+
+/// Read a migration file into feed `g` (section 23): checked, then drafted as
+/// its kind says. Only where `is_master` is false. One committed draft's file
+/// is an editor's of the feed to read in: it becomes a prod draft that a
+/// second person approves, as one made by hand would. The whole feed's is an
+/// admin's: it plans every step of the feed and remembers `since_version`.
+pub async fn import(
+    pool: &PgPool,
+    is_master: bool,
+    ctx: &Ctx,
+    g: &str,
+    bytes: &[u8],
+    opts: &ImportOpts,
+) -> EditorResult<Report> {
+    ctx.require_feed_role(g, Role::Editor)?;
+    let pkg = package_for(is_master, g, bytes)?;
+    match pkg.manifest.kind.as_str() {
         "change_set" => import_change_set(pool, ctx, g, &pkg, opts).await,
         "full" if !ctx.is_admin() => Err(EditorError::forbidden(
             "role_required",
@@ -2093,9 +2114,14 @@ async fn read_history(conn: &mut PgConnection, g: &str) -> EditorResult<History>
 
 /// Migration drafts of the feed still open: a full migration plans against
 /// what is committed, so it waits for them.
-async fn open_migration_sets(conn: &mut PgConnection, g: &str) -> EditorResult<Vec<Value>> {
+pub(super) async fn open_migration_sets(
+    conn: &mut PgConnection,
+    g: &str,
+) -> EditorResult<Vec<Value>> {
     let rows = sqlx::query(
-        "SELECT s.change_set_id, s.title, s.status FROM gtfs_change_set s \
+        "SELECT s.change_set_id, s.title, s.status, s.created_at, \
+                (SELECT count(*) FROM gtfs_change c WHERE c.change_set_id = s.change_set_id) AS changes \
+         FROM gtfs_change_set s \
          WHERE s.gtfs_id = $1 AND s.status IN ('draft', 'submitted', 'approved') \
            AND EXISTS (SELECT 1 FROM gtfs_migration_import m \
                         WHERE m.gtfs_id = $1 AND s.change_set_id = ANY (m.change_set_ids)) \
@@ -2110,6 +2136,8 @@ async fn open_migration_sets(conn: &mut PgConnection, g: &str) -> EditorResult<V
                 "change_set_id": r.try_get::<Uuid, _>("change_set_id")?,
                 "title": r.try_get::<String, _>("title")?,
                 "status": r.try_get::<String, _>("status")?,
+                "created_at": r.try_get::<DateTime<Utc>, _>("created_at")?,
+                "changes": r.try_get::<i64, _>("changes")?,
             }))
         })
         .collect::<Result<Vec<_>, sqlx::Error>>()
@@ -2984,7 +3012,7 @@ fn note_not_in_file(master: &State, scopes: &[String], report: &mut Report) {
     }
 }
 
-async fn import_full(
+pub(super) async fn import_full(
     pool: &PgPool,
     ctx: &Ctx,
     g: &str,
