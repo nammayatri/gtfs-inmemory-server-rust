@@ -19,7 +19,8 @@
 # tests/editor_routes_tools_flow.rs, tests/editor_plan_draft_flow.rs and
 # tests/editor_gps_line_flow.rs (which also starts a fake ClickHouse and a fake
 # OSRM on localhost) and tests/editor_migration_flow.rs and
-# tests/editor_migration_whole_feed_flow.rs (master to prod, section 23: they
+# tests/editor_migration_whole_feed_flow.rs (master to prod, section 23) and
+# tests/editor_migration_job_flow.rs (the same by a job, section 38: they
 # need a second local database with the editor schema as prod,
 # EDITOR_TEST_PROD_DATABASE_URL, and skip themselves without one), which use
 # their own feeds and accounts, then proves the chennai_bus rows were not touched
@@ -101,6 +102,7 @@ EDITOR_TEST_DATABASE_URL="$DB_URL" cargo test --locked --test editor_flow \
   --test editor_plan_draft_flow \
   --test editor_migration_flow \
   --test editor_migration_whole_feed_flow \
+  --test editor_migration_job_flow \
   -- --nocapture || status=$?
 
 proposals_after="$(proposals)"
